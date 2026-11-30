@@ -33,7 +33,7 @@ local loadCounts = {}
 local feedbackCounts = {}
 local myFeedbacks = {}
 local feedbackBusy = {}
-local feedbackLoadedToken = nil
+local feedbackLoadedToken, feedbackLoadingToken = nil, nil
 local selectedGroupKey = "current"
 local currentMode = "detail" -- "detail" (游戏详情+脚本页) 或 "gallery" (全部游戏大画廊海报墙)
 local entitlement, activeRun, loadingScriptId = nil, nil, nil
@@ -299,18 +299,20 @@ end
 loadFeedbacks = function()
     if not owner.alive or not token then return end
     local activeToken = token
-    if feedbackLoadedToken == activeToken then return end
-    feedbackLoadedToken = activeToken
+    if feedbackLoadedToken == activeToken or feedbackLoadingToken == activeToken then return end
+    feedbackLoadingToken = activeToken
     local data, err = api("GET", "/api/hub/feedbacks", nil, activeToken)
+    if feedbackLoadingToken == activeToken then feedbackLoadingToken = nil end
     if not owner.alive or token ~= activeToken then return end
-    if data and type(data.selections) == "table" then
+    if data and type(data.votes) == "table" then
         local nextMap = {}
-        for id, sel in pairs(data.selections) do
+        for id, sel in pairs(data.votes) do
             if type(id) == "string" and (sel == "HELPFUL" or sel == "UNHELPFUL") then
                 nextMap[id] = sel
             end
         end
         myFeedbacks = nextMap
+        feedbackLoadedToken = activeToken
         refreshView()
     elseif authorizationErrors[err] then
         terminate("授权已失效：" .. errorText(err))
@@ -329,6 +331,17 @@ submitFeedback = function(script, clicked)
         setStatus("此 Key 未包含该游戏，仅支持评价已授权脚本")
         return
     end
+    -- Wait for the initial selection before deciding between voting and CLEAR.
+    local expectedToken = token
+    if feedbackLoadedToken ~= expectedToken then
+        loadFeedbacks()
+        if not owner.alive or token ~= expectedToken then return end
+        if feedbackLoadedToken ~= expectedToken then
+            setStatus("评价状态尚未就绪，请稍后点击重试")
+            return
+        end
+    end
+    if os.clock() >= leaseUntil then terminate("运行租约已到期") return end
     local current = myFeedbacks[script.id]
     local vote = (current == clicked) and "CLEAR" or clicked
     feedbackBusy[script.id] = true
@@ -1389,7 +1402,7 @@ endSession = function(message)
     if not owner.alive then return end
     local oldToken = token
     token, sessionId, leaseUntil = nil, nil, 0
-    feedbackLoadedToken = nil
+    feedbackLoadedToken, feedbackLoadingToken = nil, nil
     table.clear(myFeedbacks)
     table.clear(feedbackBusy)
     pendingKey = ""

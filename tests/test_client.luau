@@ -25,7 +25,7 @@ local function fixture(options)
     local server = {deniedParents=options.deniedParents,guiUnavailable=options.guiUnavailable,nowMillis=datetime.fromIsoDate("2027-04-08T16:00:00Z").unixTimestampMillis,source=options.source or originalSource, lease=options.lease or 300,
         delayLogin=options.delayLogin or 0, delayLoad=options.delayLoad or 0,
         delayHeartbeat=options.delayHeartbeat or 0, loginError=options.loginError,
-        loadError=options.loadError, heartbeatError=options.heartbeatError, feedbackError=options.feedbackError,
+        loadError=options.loadError, heartbeatError=options.heartbeatError, feedbackError=options.feedbackError, feedbackReadError=options.feedbackReadError,
         networkHeartbeat=options.networkHeartbeat, invalidHeartbeat=options.invalidHeartbeat, loginNetworkOnce=options.loginNetworkOnce}
     local hubEnv = {}
     if not options.noKey then hubEnv.HUB_KEY=options.externalKey~=nil and options.externalKey or "RSH_" .. string.rep("a",43) end
@@ -230,7 +230,10 @@ local function fixture(options)
             data={sessionId=server.invalidHeartbeat and "another-session" or "fixture",sequence=body.sequence,remainingLeaseSeconds=300,kind=options.kind or "GAME",gameId=options.gameId or "demo",entitlementExpiresAt=options.expiresAt}
         elseif args.Url:find("/feedbacks",1,true) then
             counter.feedbackLoads+=1
-            data={selections=table.clone(feedbackState.selections)}
+            local snapshot=table.clone(feedbackState.selections)
+            if options.delayFeedbackRead then task.wait(options.delayFeedbackRead) end
+            err=server.feedbackReadError
+            data={votes=snapshot}
         elseif args.Url:find("/feedback",1,true) then
             local id=args.Url:match("/api/hub/scripts/(hall%-%d+)/feedback$")
             local targetScript=nil
@@ -1623,6 +1626,30 @@ check("脚本好用不好用评价支持拉取状态、切换取消、权限边�
     untilTrue(function()return vip.counter.feedbackPosts==1 end)
     assert(vip.counter.feedbackVotes[1].id=="hall-8" and vip.counter.feedbackVotes[1].vote=="HELPFUL" and vip.byName("VoteHelpful").Text=="👍 2")
     assert(vip.counter.loads==0)
+end)
+check("评价状态读取完成前保持等待，随后按真实 votes 字段取消已有评价",function()
+    local scripts={{id="hall-7",gameId="demo",nameZh="授权检查",nameEn="Check",enabled=true,universeIds={1},placeIds={2},helpfulCount=1,unhelpfulCount=0}}
+    local f=fixture({catalog=scripts,initialFeedbacks={["hall-7"]="HELPFUL"},delayFeedbackRead=0.15})
+    f.byName("VoteHelpful").Activated:Fire()
+    task.wait(0.03)
+    assert(f.counter.feedbackPosts==0,"状态未同步时不猜测本次是投票还是取消")
+    untilTrue(function()return f.byName("VoteHelpful").BackgroundColor3==rb.Color3.fromRGB(27,56,46) end)
+    f.byName("VoteHelpful").Activated:Fire()
+    untilTrue(function()return f.counter.feedbackPosts==1 end)
+    assert(f.counter.feedbackVotes[1].vote=="CLEAR" and f.byName("VoteHelpful").Text=="👍 0")
+    assert(f.counter.loads==0 and f.counter.starts==0 and #f.counter.kicks==0)
+end)
+check("评价状态读取失败后由用户点击重试，关闭恢复保持后台监控",function()
+    local f=fixture({feedbackReadError="FEEDBACK_UNAVAILABLE"})
+    untilTrue(function()return f.counter.feedbackLoads==1 end)
+    f.byName("VoteHelpful").Activated:Fire()
+    untilTrue(function()return f.counter.feedbackLoads==2 end)
+    assert(f.counter.feedbackPosts==0 and #f.counter.kicks==0)
+    f.close();f.client();f.server.feedbackReadError=nil
+    f.byName("VoteHelpful").Activated:Fire()
+    untilTrue(function()return f.counter.feedbackPosts==1 end)
+    assert(f.counter.feedbackLoads==3 and f.counter.feedbackVotes[1].vote=="HELPFUL")
+    assert(f.owner.alive and f.counter.logins==1 and f.counter.loads==0)
 end)
 print("通过："..passed.." 项界面/监控解耦、原样加载、授权失效断开与竞态回归；Kick 为本地替身")
 
