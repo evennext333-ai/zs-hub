@@ -104,6 +104,15 @@ function Runtime.keyBadgeText(script)
     return script.requiresKey and "🔑 需Key" or "免Key"
 end
 
+-- 生成官网直购链接；已知合法 gameId 时自动附带 ?gameId= 精准定位当前游戏
+function Runtime.purchaseUrl(gameId)
+    local base = "https://www.zldelf.cloud/store"
+    if type(gameId) == "string" and #gameId >= 1 and #gameId <= 64 and gameId:match("^[A-Za-z0-9_-]+$") then
+        return base .. "?gameId=" .. gameId
+    end
+    return base
+end
+
 -- 提取支持的游戏总列表（可按关键字搜索过滤），以及当前游戏的专属与通用脚本分组
 function Runtime.gameGroups(scripts, universeId, placeId, query)
     local currentGame = Runtime.currentGame(scripts, universeId, placeId)

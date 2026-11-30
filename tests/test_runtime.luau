@@ -88,6 +88,10 @@ assert(Runtime.keyBadgeText({requiresKey = false}) == "免Key")
 assert(Runtime.keyBadgeText({}) == "卡密待同步")
 assert(Runtime.keyBadgeText({requiresKey = "false"}) == "卡密待同步")
 assert(Runtime.keyBadgeText(nil) == "卡密待同步")
+assert(Runtime.purchaseUrl(nil) == "https://www.zldelf.cloud/store")
+assert(Runtime.purchaseUrl("") == "https://www.zldelf.cloud/store")
+assert(Runtime.purchaseUrl("roblox-2440500124") == "https://www.zldelf.cloud/store?gameId=roblox-2440500124")
+assert(Runtime.purchaseUrl("../evil?x=1") == "https://www.zldelf.cloud/store", "非法字符 gameId 回退到默认商店页")
 local groups, currentGroup = Runtime.gameGroups({
     {id="other-1", gameId="beta", nameZh="Beta脚本", nameEn="Beta", placeIds={}, universeIds={99}, game={id="beta", nameZh="其他游戏Beta", nameEn="Beta Game"}},
     {id="uni-1", gameId="common", nameZh="通用1", nameEn="Uni1", universal=true, placeIds={}, universeIds={}},

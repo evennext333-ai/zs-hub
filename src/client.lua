@@ -91,9 +91,8 @@ local activeApi = API
 local fallbackApi = (type(FALLBACK_API) == "string" and FALLBACK_API ~= "" and FALLBACK_API ~= API) and FALLBACK_API or nil
 local catalogBusy, catalogRetry = false, false
 local loadCatalog, loadFeedbacks, submitFeedback
-local PURCHASE_URL = "https://www.zldelf.cloud/scripts"
-
-local function openPurchaseUrl()
+local function openPurchaseUrl(targetGameId)
+    local targetUrl = Runtime.purchaseUrl(targetGameId)
     local function try(callback)
         local ok, result = pcall(callback)
         return ok and result ~= false
@@ -105,17 +104,17 @@ local function openPurchaseUrl()
     }
     for i = 1, 5 do
         local fn = browserFns[i]
-        if type(fn) == "function" and try(function() return fn(PURCHASE_URL) end) then
+        if type(fn) == "function" and try(function() return fn(targetUrl) end) then
             opened = true
             break
         end
     end
     -- Service lookup, member access and invocation may each be restricted.
     if not opened then
-        opened = try(function() return game:GetService("GuiService"):OpenBrowserWindow(PURCHASE_URL) end)
+        opened = try(function() return game:GetService("GuiService"):OpenBrowserWindow(targetUrl) end)
     end
     if not opened then
-        opened = try(function() return game:GetService("LinkingService"):OpenUrl(PURCHASE_URL) end)
+        opened = try(function() return game:GetService("LinkingService"):OpenUrl(targetUrl) end)
     end
     local copied = false
     local clipFns = {
@@ -124,12 +123,12 @@ local function openPurchaseUrl()
     }
     for i = 1, 4 do
         local fn = clipFns[i]
-        if type(fn) == "function" and try(function() return fn(PURCHASE_URL) end) then
+        if type(fn) == "function" and try(function() return fn(targetUrl) end) then
             copied = true
             break
         end
     end
-    return opened, copied
+    return opened, copied, targetUrl
 end
 
 local function sendRequest(baseUrl, method, path, body, bearer, allowClosed, timeoutSeconds)
@@ -517,7 +516,7 @@ local function buildView(uiContext)
     local buyButton = rounded(object("TextButton", {
         Name = "BuyScripts", BackgroundColor3 = colors.surfaceElevated,
         TextColor3 = colors.accent, Font = Enum.Font.GothamBold,
-        TextSize = 13, TextScaled = false, Text = "🛒 官网购买 / 脚本库",
+        TextSize = 13, TextScaled = false, Text = "🛒 官网购买 VIP / Key",
         Active = true, Selectable = true, AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 6,
     }, panel), 9)
     outline(buyButton, colors.accent)
@@ -621,18 +620,22 @@ local function buildView(uiContext)
         BackgroundColor3 = Color3.fromRGB(0, 0, 0), BackgroundTransparency = 0.3, BorderSizePixel = 0,
         Size = UDim2.fromScale(1, 1), Visible = false, Active = true, Modal = true, ZIndex = 50 }, panel)
     local promptPanel = rounded(object("Frame", { Name = "AuthPrompt", AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(340, 196),
+        Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(360, 204),
         BackgroundColor3 = colors.surface, BorderSizePixel = 0, Active = true, ZIndex = 51 }, authPrompt), 12)
     outline(promptPanel)
     local promptTitle = text(promptPanel, "AuthPromptTitle", "请先校验 Key", 18)
     promptTitle.Font, promptTitle.ZIndex = Enum.Font.GothamBold, 52
-    place(promptTitle, 20, 20, 300, 26)
+    place(promptTitle, 20, 20, 320, 26)
     local promptBody = text(promptPanel, "AuthPromptBody", "在左侧输入 Key 并完成校验后，再点击脚本加载。", 14, colors.muted)
     promptBody.ZIndex = 52
-    place(promptBody, 20, 58, 300, 54)
-    local promptValidate = button(promptPanel, "AuthPromptValidate", "知道了", true)
+    place(promptBody, 20, 56, 320, 62)
+    local promptBuy = button(promptPanel, "AuthPromptBuy", "🛒 官网购买 Key", true)
+    promptBuy.ZIndex = 52
+    place(promptBuy, 20, 136, 156, 44)
+    local promptValidate = button(promptPanel, "AuthPromptValidate", "已有 Key", false)
     promptValidate.ZIndex = 52
-    place(promptValidate, 20, 132, 300, 44)
+    place(promptValidate, 184, 136, 156, 44)
+    local promptGameId = nil
 
     local cards, cardParts = {}, {}
     local navButtons, navParts = {}, {}
@@ -737,6 +740,34 @@ local function buildView(uiContext)
             fireTouch()
         end)
     end
+    local buyFeedbackToken = 0
+    local function triggerPurchase(targetGameId)
+        local opened, copied, targetUrl = openPurchaseUrl(targetGameId)
+        if not uiContext.alive then return end
+        buyFeedbackToken += 1
+        local currentToken = buyFeedbackToken
+        if opened then
+            buyButton.Text = "✓ 已打开官网"
+            setStatus(copied and "已打开官网商店（同时已复制链接）" or "已在浏览器打开官网商店")
+        elseif copied then
+            buyButton.Text = "✓ 已复制官网链接"
+            setStatus("当前环境未开放自动弹浏览器，已复制链接：" .. targetUrl)
+        else
+            buyButton.Text = "请访问 zldelf.cloud"
+            setStatus("请在浏览器打开：" .. targetUrl)
+        end
+        task.spawn(function()
+            task.wait(3)
+            if uiContext.alive and buyFeedbackToken == currentToken then
+                buyButton.Text = "🛒 官网购买 VIP / Key"
+            end
+        end)
+    end
+    bindClick(promptBuy, function()
+        local gid = promptGameId
+        currentView.dismissAuthPrompt()
+        triggerPurchase(gid)
+    end)
     bindClick(promptValidate, function()
         currentView.dismissAuthPrompt()
         if not loginBusy then pcall(function() keyBox:CaptureFocus() end) end
@@ -754,13 +785,14 @@ local function buildView(uiContext)
             return
         end
         if not token then
+            promptGameId = (not script.universal) and script.gameId or nil
             promptTitle.Text = loginBusy and "正在校验 Key" or "请先校验 Key"
-            promptBody.Text = loginBusy and "授权正在校验，请稍候。成功后再次点击脚本加载。" or "在左侧输入 Key 并完成校验后，再点击脚本加载。"
-            promptValidate.Text = "知道了"
+            promptBody.Text = loginBusy and "授权正在校验，请稍候。成功后再次点击脚本加载。" or "在左侧输入 Key 完成校验，或直接去官网微信/支付宝购买单游 Key / VIP。"
+            promptValidate.Text = "已有 Key"
             authPrompt.Visible = true
             return
         end
-        if notGranted(script) then setStatus("此 Key 未包含该游戏，请使用覆盖该脚本的 Key") return end
+        if notGranted(script) then setStatus("此 Key 未包含该游戏，可点击左侧「官网购买」升级 VIP 或单购该游戏 Key") return end
         task.spawn(run, script)
     end
     local function requestFeedback(script, clicked)
@@ -770,9 +802,10 @@ local function buildView(uiContext)
             return
         end
         if not token then
+            promptGameId = (not script.universal) and script.gameId or nil
             promptTitle.Text = loginBusy and "正在校验 Key" or "请先校验 Key"
-            promptBody.Text = loginBusy and "授权正在校验，请稍候。成功后即可评价脚本。" or "在左侧输入 Key 并完成校验后，即可评价脚本好用或不好用。"
-            promptValidate.Text = "知道了"
+            promptBody.Text = loginBusy and "授权正在校验，请稍候。成功后即可评价脚本。" or "完成 Key 校验后即可评价；还没有 Key 可直接前往官网购买。"
+            promptValidate.Text = "已有 Key"
             authPrompt.Visible = true
             return
         end
@@ -1329,28 +1362,8 @@ local function buildView(uiContext)
         gameNavList.CanvasPosition = Vector2.new(0, 0)
         renderNav()
     end)
-    local buyFeedbackToken = 0
     bindClick(buyButton, function()
-        local opened, copied = openPurchaseUrl()
-        if not uiContext.alive then return end
-        buyFeedbackToken += 1
-        local currentToken = buyFeedbackToken
-        if opened then
-            buyButton.Text = "✓ 已打开官网"
-            setStatus(copied and "已打开官网脚本库（同时已复制链接）" or "已在浏览器打开官网脚本库")
-        elseif copied then
-            buyButton.Text = "✓ 已复制官网链接"
-            setStatus("当前环境未开放自动弹浏览器，已复制链接：" .. PURCHASE_URL)
-        else
-            buyButton.Text = "请访问 zldelf.cloud"
-            setStatus("请在浏览器打开：" .. PURCHASE_URL)
-        end
-        task.spawn(function()
-            task.wait(3)
-            if uiContext.alive and buyFeedbackToken == currentToken then
-                buyButton.Text = "🛒 官网购买 / 脚本库"
-            end
-        end)
+        triggerPurchase(activeGroup and activeGroup.gameId or nil)
     end)
     if keyBox.FocusLost then
         connect(keyBox.FocusLost, function(enterPressed)
