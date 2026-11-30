@@ -770,10 +770,21 @@ local function buildView(uiContext)
     end)
     bindClick(promptValidate, function()
         currentView.dismissAuthPrompt()
-        if not loginBusy then pcall(function() keyBox:CaptureFocus() end) end
+        if not token and not loginBusy then pcall(function() keyBox:CaptureFocus() end) end
     end)
     local function notGranted(script)
         return entitlement and entitlement.kind == "GAME" and entitlement.gameId ~= script.gameId
+    end
+    local function promptPurchase(script)
+        promptGameId = (not script.universal) and script.gameId or nil
+        promptTitle.Text = "此 Key 未包含该游戏"
+        promptBody.Text = script.universal
+            and "当前单游戏 Key 不含此通用脚本，请前往官网购买全游戏 VIP。"
+            or "请购买此脚本所属游戏的 Key，或升级全游戏 VIP。"
+        promptBuy.Text = script.universal and "官网购买 VIP" or "官网购买此游戏 / VIP"
+        promptValidate.Text = "返回"
+        authPrompt.Visible = true
+        setStatus("此 Key 未包含该游戏，请选择匹配的游戏 Key 或全游戏 VIP")
     end
     local function isScriptPlayableInHere(script)
         return script.universal or Runtime.rank(script, game.GameId, game.PlaceId) == 0
@@ -788,11 +799,12 @@ local function buildView(uiContext)
             promptGameId = (not script.universal) and script.gameId or nil
             promptTitle.Text = loginBusy and "正在校验 Key" or "请先校验 Key"
             promptBody.Text = loginBusy and "授权正在校验，请稍候。成功后再次点击脚本加载。" or "在左侧输入 Key 完成校验，或直接去官网微信/支付宝购买单游 Key / VIP。"
+            promptBuy.Text = script.universal and "官网购买 VIP" or "官网购买 Key / VIP"
             promptValidate.Text = "已有 Key"
             authPrompt.Visible = true
             return
         end
-        if notGranted(script) then setStatus("此 Key 未包含该游戏，可点击左侧「官网购买」升级 VIP 或单购该游戏 Key") return end
+        if notGranted(script) then promptPurchase(script) return end
         task.spawn(run, script)
     end
     local function requestFeedback(script, clicked)
@@ -805,11 +817,13 @@ local function buildView(uiContext)
             promptGameId = (not script.universal) and script.gameId or nil
             promptTitle.Text = loginBusy and "正在校验 Key" or "请先校验 Key"
             promptBody.Text = loginBusy and "授权正在校验，请稍候。成功后即可评价脚本。" or "完成 Key 校验后即可评价；还没有 Key 可直接前往官网购买。"
+            promptBuy.Text = script.universal and "官网购买 VIP" or "官网购买 Key / VIP"
             promptValidate.Text = "已有 Key"
             authPrompt.Visible = true
             return
         end
         if notGranted(script) then
+            promptPurchase(script)
             setStatus("此 Key 未包含该游戏，仅支持评价已授权脚本")
             return
         end
