@@ -85,6 +85,19 @@ function Runtime.compactCount(count)
     return tostring(n)
 end
 
+-- 计算脚本好用/不好用评价汇总（与官网/后台阈值一致：样本 >= 3 才计算好评率与预警）
+function Runtime.feedbackSummary(helpful, unhelpful)
+    local h = math.max(0, math.floor(tonumber(helpful) or 0))
+    local u = math.max(0, math.floor(tonumber(unhelpful) or 0))
+    local total = h + u
+    if total < 3 then
+        return { helpful = h, unhelpful = u, total = total, rate = nil, tone = "neutral" }
+    end
+    local rate = math.floor((h / total) * 100 + 0.5)
+    local tone = rate >= 80 and "good" or (rate >= 60 and "mid" or "low")
+    return { helpful = h, unhelpful = u, total = total, rate = rate, tone = tone }
+end
+
 -- 格式化脚本是否需要 Key（原脚本自带卡密）的标识文案
 function Runtime.keyBadgeText(script)
     if type(script) ~= "table" or type(script.requiresKey) ~= "boolean" then return "卡密待同步" end

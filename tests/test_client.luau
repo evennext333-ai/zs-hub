@@ -17,11 +17,15 @@ end
 local function fixture(options)
     options = options or {}
     local objects, threads = {}, {}
-    local counter = {logins=0, loads=0, heartbeats=0, deletes=0, loadIds={}, catalogs=0, guiLookups=0, starts=0, cleanups=0, kicks={}, warnings={}, sources={}, openedUrls={}, copiedTexts={}}
+    local counter = {logins=0, loads=0, heartbeats=0, deletes=0, loadIds={}, catalogs=0, feedbackLoads=0, feedbackPosts=0, feedbackVotes={}, guiLookups=0, starts=0, cleanups=0, kicks={}, warnings={}, sources={}, openedUrls={}, copiedTexts={}}
+    local feedbackState = {counts={}, selections={}}
+    if type(options.initialFeedbacks)=="table" then
+        for id,sel in pairs(options.initialFeedbacks) do feedbackState.selections[id]=sel end
+    end
     local server = {deniedParents=options.deniedParents,guiUnavailable=options.guiUnavailable,nowMillis=datetime.fromIsoDate("2027-04-08T16:00:00Z").unixTimestampMillis,source=options.source or originalSource, lease=options.lease or 300,
         delayLogin=options.delayLogin or 0, delayLoad=options.delayLoad or 0,
         delayHeartbeat=options.delayHeartbeat or 0, loginError=options.loginError,
-        loadError=options.loadError, heartbeatError=options.heartbeatError,
+        loadError=options.loadError, heartbeatError=options.heartbeatError, feedbackError=options.feedbackError,
         networkHeartbeat=options.networkHeartbeat, invalidHeartbeat=options.invalidHeartbeat, loginNetworkOnce=options.loginNetworkOnce}
     local hubEnv = {}
     if not options.noKey then hubEnv.HUB_KEY=options.externalKey~=nil and options.externalKey or "RSH_" .. string.rep("a",43) end
@@ -224,6 +228,36 @@ local function fixture(options)
             else err=server.heartbeatError end
             local body=serde.decode("json",args.Body)
             data={sessionId=server.invalidHeartbeat and "another-session" or "fixture",sequence=body.sequence,remainingLeaseSeconds=300,kind=options.kind or "GAME",gameId=options.gameId or "demo",entitlementExpiresAt=options.expiresAt}
+        elseif args.Url:find("/feedbacks",1,true) then
+            counter.feedbackLoads+=1
+            data={selections=table.clone(feedbackState.selections)}
+        elseif args.Url:find("/feedback",1,true) then
+            local id=args.Url:match("/api/hub/scripts/(hall%-%d+)/feedback$")
+            local targetScript=nil
+            for _,script in ipairs(options.catalog or {entry})do if script.id==id then targetScript=script end end
+            assert(targetScript,"仅评价目录中存在的脚本")
+            local body=serde.decode("json",args.Body)
+            counter.feedbackPosts+=1
+            table.insert(counter.feedbackVotes,{id=id,vote=body.vote})
+            err=server.feedbackError
+            if not err and (options.kind or "GAME")=="GAME" and (options.gameId or "demo")~=targetScript.gameId then
+                err="HUB_GAME_NOT_GRANTED";status=403
+            end
+            if not err then
+                local c=feedbackState.counts[id]
+                if not c then
+                    c={helpful=tonumber(targetScript.helpfulCount) or 0,unhelpful=tonumber(targetScript.unhelpfulCount) or 0}
+                    feedbackState.counts[id]=c
+                end
+                local prev=feedbackState.selections[id]
+                local nextSel=(body.vote=="HELPFUL" or body.vote=="UNHELPFUL") and body.vote or nil
+                if prev=="HELPFUL" and nextSel~="HELPFUL" then c.helpful=math.max(0,c.helpful-1)
+                elseif prev=="UNHELPFUL" and nextSel~="UNHELPFUL" then c.unhelpful=math.max(0,c.unhelpful-1) end
+                if nextSel=="HELPFUL" and prev~="HELPFUL" then c.helpful+=1
+                elseif nextSel=="UNHELPFUL" and prev~="UNHELPFUL" then c.unhelpful+=1 end
+                feedbackState.selections[id]=nextSel
+                data={id=id,helpfulCount=c.helpful,unhelpfulCount=c.unhelpful,selection=nextSel}
+            end
         elseif args.Url:find("/load",1,true) then
             local id=args.Url:match("/api/hub/scripts/(hall%-%d+)/load$")
             local exists=false
@@ -835,7 +869,7 @@ check("鼠标拖动、触控独占与窗口边界",function()
 end)
 check("卡片填充控件不叠加默认边框",function()
     local f=fixture({noKey=true})
-    for _,name in ipairs({"CardAction","KeyBadge","GameMatchBadge"}) do
+    for _,name in ipairs({"CardAction","KeyBadge","GameMatchBadge","VoteHelpful","VoteUnhelpful"}) do
         local item=f.byName(name)
         assert(item.BackgroundTransparency==0)
         assert(item.BorderSizePixel==0,"自定义圆角控件应移除原生边框："..name)
@@ -843,17 +877,22 @@ check("卡片填充控件不叠加默认边框",function()
 end)
 check("三端紧凑与标准卡片字段和加载区域不重叠",function()
     local scripts={
-        {id="hall-7",gameId="demo",nameZh=string.rep("长标题",12),nameEn="Long title",enabled=true,requiresKey=true,placeIds={2},universeIds={},tags={},aliases={},scenario="场景字段"},
-        {id="hall-9",gameId="common",nameZh="通用工具",nameEn="Common",enabled=true,universal=true,requiresKey=false,placeIds={},universeIds={},tags={},aliases={},scenario="通用场景"},
+        {id="hall-7",gameId="demo",nameZh=string.rep("长标题",12),nameEn="Long title",enabled=true,requiresKey=true,placeIds={2},universeIds={},tags={},aliases={},scenario="场景字段",helpfulCount=12,unhelpfulCount=2},
+        {id="hall-9",gameId="common",nameZh="通用工具",nameEn="Common",enabled=true,universal=true,requiresKey=false,placeIds={},universeIds={},tags={},aliases={},scenario="通用场景",helpfulCount=1,unhelpfulCount=4},
     }
     local f=fixture({catalog=scripts,noKey=true})
     for _,size in ipairs({{1040,720},{962,691},{900,580},{900,579},{899,629},{793,311},{627,297},{640,300}})do
         f.resize(size[1],size[2])
         local cell=f.byName("CurrentCardLayout").CellSize
         local title,scenario,count,action=f.byName("ScriptName"),f.byName("Scenario"),f.byName("LoadCount"),f.byName("CardAction")
+        local vh,vu=f.byName("VoteHelpful"),f.byName("VoteUnhelpful")
         assert(title.Position.Y.Offset+title.Size.Y.Offset<=scenario.Position.Y.Offset)
         assert(scenario.Position.Y.Offset+scenario.Size.Y.Offset<=count.Position.Y.Offset)
         assert(count.Position.Y.Offset+count.Size.Y.Offset+4<=action.Position.Y.Offset)
+        assert(count.Position.X.Offset+count.Size.X.Offset<=vh.Position.X.Offset,"执行次数与好评按钮不重叠")
+        assert(vh.Position.X.Offset+vh.Size.X.Offset<=vu.Position.X.Offset,"好评与差评按钮不重叠")
+        assert(vu.Position.X.Offset+vu.Size.X.Offset<=cell.X.Offset-8,"差评按钮不超出卡片右边界")
+        assert(vh.Position.Y.Offset+vh.Size.Y.Offset+4<=action.Position.Y.Offset,"评价按钮与加载按钮不重叠")
         assert(action.Position.Y.Offset+action.Size.Y.Offset<=cell.Y.Offset-8)
         local actionWidth=action.Size.X.Scale*cell.X.Offset+action.Size.X.Offset
         assert(action.Position.X.Offset>=8 and action.Position.X.Offset+actionWidth<=cell.X.Offset-8)
@@ -1527,6 +1566,63 @@ check("全部游戏按累计执行次数排列热门趋势并展示 TOP 徽章",
     untilTrue(function()return f.counter.starts==1 end)
     f.byName("TabAllGames").Activated:Fire()
     assert(navPart("GameNav_current","NavSub").Text:find("16",1,true),"执行后返回全部游戏立即反映最新次数")
+end)
+check("脚本好用不好用评价支持拉取状态、切换取消、权限边界与防误触加载",function()
+    local scripts={
+        {id="hall-7",gameId="demo",nameZh="当前好评脚本",nameEn="Good",enabled=true,placeIds={2},universeIds={1},helpfulCount=4,unhelpfulCount=1,
+            game={id="demo",nameZh="当前游戏",nameEn="Demo"}},
+        {id="hall-8",gameId="other",nameZh="他游预警脚本",nameEn="Warn",enabled=true,placeIds={88},universeIds={88},helpfulCount=1,unhelpfulCount=4,
+            game={id="other",nameZh="其他游戏",nameEn="Other"}},
+    }
+    -- 1. 未登录点击评价弹授权提示且不加载脚本
+    local unauth=fixture({catalog=scripts,noKey=true})
+    unauth.byName("VoteHelpful").Activated:Fire()
+    assert(unauth.byName("AuthPromptOverlay").Visible and unauth.counter.loads==0 and unauth.counter.feedbackPosts==0)
+    -- 2. 登录后拉取已有评价，支持切换与取消，且点击或触摸评价按钮绝不误触脚本加载
+    local f=fixture({catalog=scripts,kind="GAME",gameId="demo",initialFeedbacks={["hall-7"]="HELPFUL"}})
+    untilTrue(function()return f.counter.feedbackLoads==1 end)
+    local vh,vu,card=f.byName("VoteHelpful"),f.byName("VoteUnhelpful"),f.byName("ScriptCard_hall-7")
+    assert(vh.Text=="👍 4" and vu.Text=="👎 1")
+    assert(vh.BackgroundColor3==rb.Color3.fromRGB(27,56,46),"登录后高亮已有好评")
+    -- 点击差评切换 HELPFUL -> UNHELPFUL，同时模拟父卡片同帧 Activated 不误触发加载
+    vu.Activated:Fire()
+    card.Activated:Fire()
+    untilTrue(function()return f.counter.feedbackPosts==1 end)
+    assert(f.counter.feedbackVotes[1].vote=="UNHELPFUL" and vh.Text=="👍 3" and vu.Text=="👎 2")
+    assert(vu.BackgroundColor3==rb.Color3.fromRGB(72,34,38),"切换后高亮差评")
+    assert(f.counter.loads==0 and f.counter.starts==0,"点击评价按钮不得触发脚本加载")
+    -- 再次点击差评取消评价（CLEAR）
+    vu.Activated:Fire()
+    untilTrue(function()return f.counter.feedbackPosts==2 end)
+    assert(f.counter.feedbackVotes[2].vote=="CLEAR" and vh.Text=="👍 3" and vu.Text=="👎 1")
+    assert(f.counter.loads==0 and f.counter.starts==0)
+    -- 移动端 Touch 落在 VoteHelpful 区域时，card 忽略触摸、仅触发投票
+    card.AbsolutePosition=rb.Vector2.new(100,100);card.AbsoluteSize=rb.Vector2.new(200,140)
+    vh.AbsolutePosition=rb.Vector2.new(200,190);vh.AbsoluteSize=rb.Vector2.new(40,20)
+    local t={UserInputType=rb.Enum.UserInputType.Touch,Position=rb.Vector3.new(210,198,0)}
+    card.InputBegan:Fire(t);vh.InputBegan:Fire(t)
+    card.InputEnded:Fire(t);vh.InputEnded:Fire(t)
+    untilTrue(function()return f.counter.feedbackPosts==3 end)
+    assert(f.counter.feedbackVotes[3].vote=="HELPFUL" and vh.Text=="👍 4" and f.counter.loads==0)
+    -- 关闭界面重开后保持评价高亮和计数
+    f.close();f.client()
+    assert(f.byName("VoteHelpful").Text=="👍 4" and f.byName("VoteHelpful").BackgroundColor3==rb.Color3.fromRGB(27,56,46))
+    -- 3. 单游戏 Key 查看其他游戏脚本时不可评价；VIP 会员可跨游戏评价且低好评脚本标红预警
+    f.byName("TabAllGames").Activated:Fire()
+    f.byName("GameNav_other").Activated:Fire()
+    local otherVu=f.byName("VoteUnhelpful")
+    assert(otherVu.Text=="👎 4" and otherVu.TextColor3==rb.Color3.fromRGB(244,164,164),"低好评脚本差评按钮自动标红预警")
+    otherVu.Activated:Fire()
+    task.wait(0.05)
+    assert(f.counter.feedbackPosts==3 and f.byName("SessionStatus").Text:find("未包含该游戏",1,true))
+    local vip=fixture({catalog=scripts,kind="MEMBER"})
+    untilTrue(function()return vip.counter.feedbackLoads==1 end)
+    vip.byName("TabAllGames").Activated:Fire()
+    vip.byName("GameNav_other").Activated:Fire()
+    vip.byName("VoteHelpful").Activated:Fire()
+    untilTrue(function()return vip.counter.feedbackPosts==1 end)
+    assert(vip.counter.feedbackVotes[1].id=="hall-8" and vip.counter.feedbackVotes[1].vote=="HELPFUL" and vip.byName("VoteHelpful").Text=="👍 2")
+    assert(vip.counter.loads==0)
 end)
 print("通过："..passed.." 项界面/监控解耦、原样加载、授权失效断开与竞态回归；Kick 为本地替身")
 

@@ -30,6 +30,10 @@ local view, mountingUI = nil, false
 local statusMessage = "正在获取正式目录…"
 local catalog = {}
 local loadCounts = {}
+local feedbackCounts = {}
+local myFeedbacks = {}
+local feedbackBusy = {}
+local feedbackLoadedToken = nil
 local selectedGroupKey = "current"
 local currentMode = "detail" -- "detail" (游戏详情+脚本页) 或 "gallery" (全部游戏大画廊海报墙)
 local entitlement, activeRun, loadingScriptId = nil, nil, nil
@@ -39,6 +43,7 @@ local errors = {
     HUB_SESSION_REPLACED = "此 Key 已在其他实例或设备登录", HUB_SESSION_EXPIRED = "会话已过期",
     HUB_GAME_NOT_MATCHED = "此 Key 与当前游戏或地图不匹配", HUB_GAME_NOT_GRANTED = "此 Key 未包含该游戏",
     HUB_SCRIPT_UNAVAILABLE = "脚本尚未上架", HUB_KEY_EXISTS = "已有 Key，遗失后请在领取页重置",
+    HUB_FEEDBACK_INVALID = "评价参数无效", NOT_FOUND = "脚本不存在",
     NETWORK_ERROR = "网络暂时异常", INVALID_RESPONSE = "服务响应异常",
     RATE_LIMIT_EXCEEDED = "请求过于频繁，请稍后重试",
 }
@@ -53,6 +58,13 @@ local function getScriptLoadCount(script)
     local tracked = loadCounts[script.id]
     if tracked ~= nil then return tracked end
     return math.max(0, math.floor(tonumber(script.loadCount) or 0))
+end
+
+local function getScriptFeedback(script)
+    local tracked = feedbackCounts[script.id]
+    if tracked ~= nil then return tracked.helpful, tracked.unhelpful end
+    return math.max(0, math.floor(tonumber(script.helpfulCount) or 0)),
+        math.max(0, math.floor(tonumber(script.unhelpfulCount) or 0))
 end
 
 local function refreshView()
@@ -78,7 +90,7 @@ end
 local activeApi = API
 local fallbackApi = (type(FALLBACK_API) == "string" and FALLBACK_API ~= "" and FALLBACK_API ~= API) and FALLBACK_API or nil
 local catalogBusy, catalogRetry = false, false
-local loadCatalog
+local loadCatalog, loadFeedbacks, submitFeedback
 local PURCHASE_URL = "https://www.zldelf.cloud/scripts"
 
 local function openPurchaseUrl()
@@ -225,6 +237,7 @@ login = function(inputKey)
     requestSequence = 0
     setStatus("授权有效 · " .. (data.kind == "MEMBER" and "全游戏会员" or "单游戏 30 天"))
     if #catalog == 0 and loadCatalog then task.spawn(loadCatalog) end
+    if loadFeedbacks then task.spawn(loadFeedbacks) end
     return true
 end
 
@@ -283,6 +296,77 @@ run = function(script)
     end
 end
 
+loadFeedbacks = function()
+    if not owner.alive or not token then return end
+    local activeToken = token
+    if feedbackLoadedToken == activeToken then return end
+    feedbackLoadedToken = activeToken
+    local data, err = api("GET", "/api/hub/feedbacks", nil, activeToken)
+    if not owner.alive or token ~= activeToken then return end
+    if data and type(data.selections) == "table" then
+        local nextMap = {}
+        for id, sel in pairs(data.selections) do
+            if type(id) == "string" and (sel == "HELPFUL" or sel == "UNHELPFUL") then
+                nextMap[id] = sel
+            end
+        end
+        myFeedbacks = nextMap
+        refreshView()
+    elseif authorizationErrors[err] then
+        terminate("授权已失效：" .. errorText(err))
+    else
+        feedbackLoadedToken = nil
+    end
+end
+
+submitFeedback = function(script, clicked)
+    if not owner.alive then return end
+    if not token then setStatus("请先校验 Key 后再评价脚本") return end
+    if os.clock() >= leaseUntil then terminate("运行租约已到期") return end
+    if feedbackBusy[script.id] then return end
+    if not script.enabled then setStatus("待上架脚本暂不支持评价") return end
+    if entitlement and entitlement.kind == "GAME" and entitlement.gameId ~= script.gameId then
+        setStatus("此 Key 未包含该游戏，仅支持评价已授权脚本")
+        return
+    end
+    local current = myFeedbacks[script.id]
+    local vote = (current == clicked) and "CLEAR" or clicked
+    feedbackBusy[script.id] = true
+    local activeToken = token
+    refreshView()
+    local data, err = api("POST", "/api/hub/scripts/" .. script.id .. "/feedback", { vote = vote }, activeToken)
+    feedbackBusy[script.id] = nil
+    if not owner.alive or token ~= activeToken then return end
+    if os.clock() >= leaseUntil then terminate("运行租约已到期") return end
+    if not data or type(data.helpfulCount) ~= "number" or type(data.unhelpfulCount) ~= "number" then
+        if authorizationErrors[err] then
+            terminate("授权已失效：" .. errorText(err))
+        else
+            setStatus("评价失败：" .. errorText(err or "INVALID_RESPONSE"))
+        end
+        return
+    end
+    local helpful = math.max(0, math.floor(data.helpfulCount))
+    local unhelpful = math.max(0, math.floor(data.unhelpfulCount))
+    feedbackCounts[script.id] = { helpful = helpful, unhelpful = unhelpful }
+    script.helpfulCount = helpful
+    script.unhelpfulCount = unhelpful
+    if data.selection == "HELPFUL" or data.selection == "UNHELPFUL" then
+        myFeedbacks[script.id] = data.selection
+    else
+        myFeedbacks[script.id] = nil
+    end
+    local summary = Runtime.feedbackSummary(helpful, unhelpful)
+    local suffix = summary.rate and ("（好评率 " .. tostring(summary.rate) .. "%）") or ""
+    if myFeedbacks[script.id] == "HELPFUL" then
+        setStatus("已标记好用：" .. script.nameZh .. suffix)
+    elseif myFeedbacks[script.id] == "UNHELPFUL" then
+        setStatus("已标记不好用：" .. script.nameZh .. suffix)
+    else
+        setStatus("已取消评价：" .. script.nameZh)
+    end
+end
+
 -- UI 的资源作用域仅属于这一轮视图；销毁它不会改变授权控制器。
 -- 优先使用独立 UI 容器减少与游戏界面的干扰；容器隔离不替代后台授权。
 local function buildView(uiContext)
@@ -314,7 +398,8 @@ local function buildView(uiContext)
         text = Color3.fromRGB(240, 243, 250), muted = Color3.fromRGB(158, 170, 190),
         disabledText = Color3.fromRGB(98, 108, 126),
         accent = Color3.fromRGB(240, 100, 75), ink = Color3.fromRGB(39, 19, 15),
-        success = Color3.fromRGB(115, 205, 166), danger = Color3.fromRGB(244, 164, 164),
+        success = Color3.fromRGB(115, 205, 166), successBg = Color3.fromRGB(27, 56, 46),
+        danger = Color3.fromRGB(244, 164, 164), dangerBg = Color3.fromRGB(72, 34, 38),
     }
     local function rounded(item, radius)
         object("UICorner", { CornerRadius = UDim.new(0, radius or 10) }, item)
@@ -555,7 +640,9 @@ local function buildView(uiContext)
         uiContext.onCleanup(function() connection:Disconnect() end)
     end
     local inputEpoch = 0
-    local function bindClick(btn, callback)
+    local lastChildActionAt = -1
+    local lastChildTouchInput = nil
+    local function bindClick(btn, callback, clickOpts)
         local lastKind, lastAt = nil, -1
         local touch, touchStart, touchEpoch, scrollPositions
         local function available()
@@ -573,8 +660,10 @@ local function buildView(uiContext)
             return function()
                 if not available() then return end
                 local now = os.clock()
+                if clickOpts and clickOpts.ignoreChildClick and now - lastChildActionAt < 0.15 then return end
                 if lastKind ~= nil and lastKind ~= kind and now - lastAt < 0.15 then return end
                 lastKind, lastAt = kind, now
+                if clickOpts and clickOpts.isChildAction then lastChildActionAt = now end
                 callback()
             end
         end
@@ -591,9 +680,26 @@ local function buildView(uiContext)
             return pos and size and size.X > 0 and size.Y > 0 and p.X >= pos.X and p.Y >= pos.Y
                 and p.X < pos.X + size.X and p.Y < pos.Y + size.Y
         end
+        local function hitsExcluded(p)
+            if not clickOpts or not clickOpts.exclude or not p then return false end
+            local parentSize = btn.AbsoluteSize
+            for _, child in ipairs(clickOpts.exclude) do
+                if child and child.Parent and child.Visible ~= false then
+                    local cSize = child.AbsoluteSize
+                    if parentSize and cSize and cSize.X > 0 and cSize.Y > 0
+                        and cSize.X < parentSize.X and cSize.Y < parentSize.Y
+                        and contains(child, p) then
+                        return true
+                    end
+                end
+            end
+            return false
+        end
         btn.InputBegan:Connect(function(input)
-            if touch or not input or input.UserInputType ~= Enum.UserInputType.Touch or not available() or not point(input) or not contains(btn, point(input)) then return end
-            touch, touchStart, touchEpoch, scrollPositions = input, point(input), inputEpoch, {}
+            local p = point(input)
+            if touch or not input or input.UserInputType ~= Enum.UserInputType.Touch or not available() or not p or not contains(btn, p) or hitsExcluded(p) then return end
+            if clickOpts and clickOpts.isChildAction then lastChildTouchInput = input end
+            touch, touchStart, touchEpoch, scrollPositions = input, p, inputEpoch, {}
             local node = btn.Parent
             while node do
                 if node.ClassName == "ScrollingFrame" then scrollPositions[node] = node.CanvasPosition end
@@ -607,7 +713,8 @@ local function buildView(uiContext)
             if not input or input ~= touch then return end
             touch = nil
             local p = point(input)
-            if not available() or touchEpoch ~= inputEpoch or not p or (p - touchStart).Magnitude > 8 or not contains(btn, p) then return end
+            if clickOpts and clickOpts.ignoreChildClick and input == lastChildTouchInput then return end
+            if not available() or touchEpoch ~= inputEpoch or not p or (p - touchStart).Magnitude > 8 or not contains(btn, p) or hitsExcluded(p) then return end
             local node = btn.Parent
             while node do
                 if (node.ClassName == "Frame" or node.ClassName == "ScrollingFrame") and node.ClipsDescendants and not contains(node, p) then return end
@@ -642,6 +749,25 @@ local function buildView(uiContext)
         end
         if notGranted(script) then setStatus("此 Key 未包含该游戏，请使用覆盖该脚本的 Key") return end
         task.spawn(run, script)
+    end
+    local function requestFeedback(script, clicked)
+        if not uiContext.alive or not owner.alive then return end
+        if not script.enabled then
+            setStatus("待上架脚本暂不支持评价")
+            return
+        end
+        if not token then
+            promptTitle.Text = loginBusy and "正在校验 Key" or "请先校验 Key"
+            promptBody.Text = loginBusy and "授权正在校验，请稍候。成功后即可评价脚本。" or "在左侧输入 Key 并完成校验后，即可评价脚本好用或不好用。"
+            promptValidate.Text = "知道了"
+            authPrompt.Visible = true
+            return
+        end
+        if notGranted(script) then
+            setStatus("此 Key 未包含该游戏，仅支持评价已授权脚本")
+            return
+        end
+        task.spawn(submitFeedback, script, clicked)
     end
     local function updateRemaining()
         if not entitlement then return end
@@ -732,6 +858,25 @@ local function buildView(uiContext)
             parts.scenario.TextColor3 = playableHere and colors.muted or colors.disabledText
             parts.loadCount.Text = Runtime.loadCountText(getScriptLoadCount(script))
             parts.loadCount.TextColor3 = playableHere and colors.muted or colors.disabledText
+            local hCount, uCount = getScriptFeedback(script)
+            local summary = Runtime.feedbackSummary(hCount, uCount)
+            local mySel = myFeedbacks[script.id]
+            local voteBusy = feedbackBusy[script.id] == true
+            local canVoteBtn = script.enabled and not voteBusy
+            local helpfulActive = mySel == "HELPFUL"
+            local unhelpfulActive = mySel == "UNHELPFUL"
+            parts.voteHelpful.Active = canVoteBtn
+            parts.voteHelpful.Selectable = canVoteBtn
+            parts.voteHelpful.Text = "👍 " .. Runtime.compactCount(hCount)
+            parts.voteHelpful.BackgroundColor3 = helpfulActive and colors.successBg or colors.surfaceElevated
+            parts.voteHelpful.TextColor3 = helpfulActive and colors.success or (summary.tone == "good" and colors.success or (playableHere and colors.muted or colors.disabledText))
+            parts.voteHelpfulStroke.Color = helpfulActive and colors.success or colors.border
+            parts.voteUnhelpful.Active = canVoteBtn
+            parts.voteUnhelpful.Selectable = canVoteBtn
+            parts.voteUnhelpful.Text = "👎 " .. Runtime.compactCount(uCount)
+            parts.voteUnhelpful.BackgroundColor3 = unhelpfulActive and colors.dangerBg or colors.surfaceElevated
+            parts.voteUnhelpful.TextColor3 = unhelpfulActive and colors.danger or (summary.tone == "low" and colors.danger or (playableHere and colors.muted or colors.disabledText))
+            parts.voteUnhelpfulStroke.Color = (unhelpfulActive or summary.tone == "low") and colors.danger or colors.border
             if not playableHere then
                 parts.action.Text = "非当前游戏"
                 parts.action.TextColor3 = colors.disabledText
@@ -884,8 +1029,18 @@ local function buildView(uiContext)
             parts.title.Size = UDim2.new(1, -24, 0, c and 30 or 34)
             parts.scenario.Position = UDim2.fromOffset(12, c and 60 or 68)
             parts.scenario.Size = UDim2.new(1, -24, 0, c and 18 or 24)
-            parts.loadCount.Position = UDim2.fromOffset(12, c and 80 or 94)
-            parts.loadCount.Size = UDim2.new(1, -24, 0, 16)
+            local voteBtnW = c and 32 or (layout.cellWidth >= 220 and 46 or 40)
+            local voteGap = c and 4 or 6
+            local voteTotalW = voteBtnW * 2 + voteGap
+            local rowY = c and 78 or 92
+            local rowH = c and 18 or 20
+            local countW = math.max(36, layout.cellWidth - 24 - voteTotalW - 4)
+            parts.loadCount.Position = UDim2.fromOffset(12, rowY)
+            parts.loadCount.Size = UDim2.fromOffset(countW, rowH)
+            parts.voteHelpful.Position = UDim2.fromOffset(layout.cellWidth - 12 - voteTotalW, rowY)
+            parts.voteHelpful.Size = UDim2.fromOffset(voteBtnW, rowH)
+            parts.voteUnhelpful.Position = UDim2.fromOffset(layout.cellWidth - 12 - voteBtnW, rowY)
+            parts.voteUnhelpful.Size = UDim2.fromOffset(voteBtnW, rowH)
             local btnH = c and 28 or 32
             parts.action.Position = UDim2.fromOffset(12, layout.cardHeight - btnH - 8)
             parts.action.Size = UDim2.new(1, -24, 0, btnH)
@@ -972,6 +1127,28 @@ local function buildView(uiContext)
         local loadCount = text(card, "LoadCount", Runtime.loadCountText(getScriptLoadCount(script)), 11, playableHere and colors.muted or colors.disabledText)
         loadCount.TextYAlignment = Enum.TextYAlignment.Center
         loadCount.TextWrapped = false
+        local hCount, uCount = getScriptFeedback(script)
+        local function createVoteBtn(name, labelText)
+            local vBtn = rounded(object("TextButton", {
+                Name = name, BackgroundTransparency = 0, BackgroundColor3 = colors.surfaceElevated,
+                TextColor3 = playableHere and colors.muted or colors.disabledText,
+                Font = Enum.Font.GothamMedium, TextSize = 10, TextScaled = false, Text = labelText,
+                TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center,
+                TextWrapped = false, TextTruncate = Enum.TextTruncate.AtEnd,
+                Active = script.enabled, Selectable = script.enabled, AutoButtonColor = false,
+                BorderSizePixel = 0, ZIndex = 4,
+            }, card), 5)
+            local vStroke = outline(vBtn, colors.border)
+            return vBtn, vStroke
+        end
+        local voteHelpful, voteHelpfulStroke = createVoteBtn("VoteHelpful", "👍 " .. Runtime.compactCount(hCount))
+        local voteUnhelpful, voteUnhelpfulStroke = createVoteBtn("VoteUnhelpful", "👎 " .. Runtime.compactCount(uCount))
+        bindClick(voteHelpful, function()
+            requestFeedback(script, "HELPFUL")
+        end, { isChildAction = true })
+        bindClick(voteUnhelpful, function()
+            requestFeedback(script, "UNHELPFUL")
+        end, { isChildAction = true })
         local action = rounded(text(card, "CardAction", available and "▶ 点击加载" or (not playableHere and "非当前游戏" or "待上架"), 12, available and colors.accent or colors.disabledText), 7)
         action.Font = Enum.Font.GothamBold
         action.BackgroundTransparency = 0
@@ -982,8 +1159,13 @@ local function buildView(uiContext)
         local actionStroke = outline(action, available and colors.accent or colors.border)
         bindClick(card, function()
             requestScript(script)
-        end)
-        cardParts[card] = { title = title, scenario = scenario, loadCount = loadCount, action = action, actionStroke = actionStroke, keyBadge = keyBadge, script = script }
+        end, { ignoreChildClick = true, exclude = { voteHelpful, voteUnhelpful } })
+        cardParts[card] = {
+            title = title, scenario = scenario, loadCount = loadCount,
+            voteHelpful = voteHelpful, voteHelpfulStroke = voteHelpfulStroke,
+            voteUnhelpful = voteUnhelpful, voteUnhelpfulStroke = voteUnhelpfulStroke,
+            action = action, actionStroke = actionStroke, keyBadge = keyBadge, script = script,
+        }
         table.insert(cards, card)
     end
 
@@ -1207,6 +1389,9 @@ endSession = function(message)
     if not owner.alive then return end
     local oldToken = token
     token, sessionId, leaseUntil = nil, nil, 0
+    feedbackLoadedToken = nil
+    table.clear(myFeedbacks)
+    table.clear(feedbackBusy)
     pendingKey = ""
     if view then view.keyBox.Text = "" end
     owner.alive = false
@@ -1276,8 +1461,16 @@ loadCatalog = function()
     if data and type(data.scripts) == "table" then
         catalog = data.scripts
         for _, script in ipairs(catalog) do
-            if type(script.id) == "string" and loadCounts[script.id] == nil then
-                loadCounts[script.id] = math.max(0, math.floor(tonumber(script.loadCount) or 0))
+            if type(script.id) == "string" then
+                if loadCounts[script.id] == nil then
+                    loadCounts[script.id] = math.max(0, math.floor(tonumber(script.loadCount) or 0))
+                end
+                if feedbackCounts[script.id] == nil then
+                    feedbackCounts[script.id] = {
+                        helpful = math.max(0, math.floor(tonumber(script.helpfulCount) or 0)),
+                        unhelpful = math.max(0, math.floor(tonumber(script.unhelpfulCount) or 0)),
+                    }
+                end
             end
         end
         if view then view.render() end
