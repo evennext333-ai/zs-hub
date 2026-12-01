@@ -191,6 +191,13 @@ local function fixture(options)
             table.insert(counter.copiedTexts, tostring(value))
         end
     end
+    if options.httpGet then
+        counter.httpGets = {}
+        environment.game.HttpGet = function(_, url)
+            table.insert(counter.httpGets, url)
+            return options.httpGet(url)
+        end
+    end
     if options.alternateClipboard then
         environment.toclipboard = environment.setclipboard
         environment.setclipboard = true
@@ -1680,6 +1687,79 @@ check("评价状态读取失败后由用户点击重试，关闭恢复保持后�
     untilTrue(function()return f.counter.feedbackPosts==1 end)
     assert(f.counter.feedbackLoads==3 and f.counter.feedbackVotes[1].vote=="HELPFUL")
     assert(f.owner.alive and f.counter.logins==1 and f.counter.loads==0)
+end)
+check("请求默认声明 identity 防压缩乱码，并兼容缺 StatusCode 的 Success 响应与粘贴整段 HUB_KEY",function()
+    local validKey = "RSH_" .. string.rep("x", 43)
+    local sentKey = nil
+    local f = fixture({noKey=true, expectedKey=validKey, transport=function(args)
+        if args.Url:find("/catalog", 1, true) then
+            assert(args.Headers and args.Headers["Accept-Encoding"] == "identity", "请求头须显式声明 Accept-Encoding: identity")
+            return { Success = true, Body = serde.encode("json", { success = true, data = { scripts = {
+                { id = "hall-7", gameId = "demo", nameZh = "兼容测试脚本", nameEn = "Compat", enabled = true, placeIds = { 2 }, universeIds = { 1 } }
+            } } }) }
+        elseif args.Url:find("/sessions", 1, true) and args.Method == "POST" then
+            local decoded = serde.decode("json", args.Body)
+            sentKey = decoded.key
+            if decoded.key ~= validKey then
+                return { StatusCode = 400, Body = serde.encode("json", { success = false, error = { code = "VALIDATION_ERROR" } }) }
+            end
+        end
+    end})
+    untilTrue(function() return pcall(f.byName, "ScriptCard_hall-7") end)
+    -- 错误格式显示中文友好提示
+    f.owner.submitKey("not-a-valid-key")
+    untilTrue(function() return f.byName("SessionStatus").Text:find("Key 格式不正确", 1, true) ~= nil end)
+    -- 粘贴带 getgenv().HUB_KEY = "..." 的整段代码自动提取 47 位合法 Key
+    f.owner.submitKey('getgenv().HUB_KEY = "' .. validKey .. '"\nloadstring(game:HttpGet("https://github.com/test"))()')
+    untilTrue(function() return f.counter.logins == 1 end)
+    assert(sentKey == validKey, "应自动从整段加载代码中提取 47 位 RSH_ 卡密")
+end)
+check("request 加载目录失败时回退 game:HttpGet 并记住可用线路",function()
+    local fallback = "https://zs-hub-api.zs-hub-edge.workers.dev"
+    local f = fixture({noKey=true, fallbackApi=fallback, primaryNetworkDown=true,
+        transport=function(args)
+            if args.Url:find("/catalog", 1, true) then return { StatusCode = 0, Body = "" } end
+        end,
+        httpGet=function(url)
+            if url:find(fallback, 1, true) == 1 then
+                return serde.encode("json", { success = true, data = { scripts = {
+                    { id = "hall-7", gameId = "demo", nameZh = "HttpGet 兜底脚本", nameEn = "Fallback", enabled = true, placeIds = { 2 }, universeIds = { 1 } }
+                } } })
+            end
+            error("primary HttpGet blocked")
+        end,
+    })
+    untilTrue(function() return pcall(f.byName, "ScriptCard_hall-7") end)
+    assert(#f.counter.httpGets == 2, "应依次尝试主线路与备用线路的 HttpGet 兜底")
+    assert(f.byName("RetryCatalog").Visible == false)
+end)
+check("目录拉取失败（含已自动登录）显示错误与手动重试按钮，且支持自动退避恢复",function()
+    -- 1. 已预填 HUB_KEY 自动登录成功但目录双路失败 -> 仍显示目录错误和 RetryCatalog 按钮，点击重试即恢复
+    local failCatalog = true
+    local f1 = fixture({fallbackApi=edge, transport=function(args)
+        if args.Url:find("/catalog", 1, true) and failCatalog then
+            return { StatusCode = 503, Body = "" }
+        end
+    end})
+    untilTrue(function() return f1.counter.logins == 1 and f1.byName("RetryCatalog").Visible end)
+    assert(f1.byName("OperationStatus").Text:find("目录加载失败", 1, true), "即使已授权也要在主区提示目录失败")
+    assert(f1.byName("RetryCatalog").Size.Y.Offset >= 44)
+    failCatalog = false
+    f1.byName("RetryCatalog").Activated:Fire()
+    untilTrue(function() return f1.counter.catalogs == 1 and f1.byName("RetryCatalog").Visible == false end)
+    assert(f1.byName("ScriptCard_hall-7") ~= nil)
+    -- 2. 未点击手动重试时，3 秒后自动退避重拉并恢复
+    local failAuto = true
+    local f2 = fixture({noKey=true, transport=function(args)
+        if args.Url:find("/catalog", 1, true) and failAuto then
+            return { StatusCode = 503, Body = "" }
+        end
+    end})
+    untilTrue(function() return f2.byName("RetryCatalog").Visible end)
+    failAuto = false
+    f2.advanceClock(3.2)
+    untilTrue(function() return f2.counter.catalogs == 1 and f2.byName("RetryCatalog").Visible == false end)
+    assert(f2.byName("ScriptCard_hall-7") ~= nil)
 end)
 print("通过："..passed.." 项界面/监控解耦、原样加载、授权失效断开与竞态回归；Kick 为本地替身")
 

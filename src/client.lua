@@ -18,7 +18,7 @@ local Players = game:GetService("Players")
 local player = Players.LocalPlayer
 local kickPlayer = player.Kick
 assert(type(kickPlayer) == "function", "运行环境需要支持结束当前游戏会话")
-local requestFn = request or http_request or (syn and syn.request) or (http and http.request)
+local requestFn = request or http_request or (syn and syn.request) or (http and http.request) or (fluxus and fluxus.request) or httprequest
 assert(type(requestFn) == "function", "运行环境需要支持 HTTPS POST 和请求头")
 assert(type(loadstring) == "function", "运行环境需要支持 loadstring")
 local owner = { alive = true, policy = "background-v1" }
@@ -44,6 +44,8 @@ local errors = {
     HUB_GAME_NOT_MATCHED = "此 Key 与当前游戏或地图不匹配", HUB_GAME_NOT_GRANTED = "此 Key 未包含该游戏",
     HUB_SCRIPT_UNAVAILABLE = "脚本尚未上架", HUB_KEY_EXISTS = "已有 Key，遗失后请在领取页重置",
     HUB_FEEDBACK_INVALID = "评价参数无效", NOT_FOUND = "脚本不存在",
+    VALIDATION_ERROR = "Key 格式不正确，请粘贴完整的 RSH_ 卡密",
+    UPSTREAM_UNAVAILABLE = "服务线路暂时拥堵，请稍后重试",
     NETWORK_ERROR = "网络暂时异常", INVALID_RESPONSE = "服务响应异常",
     RATE_LIMIT_EXCEEDED = "请求过于频繁，请稍后重试",
 }
@@ -90,6 +92,7 @@ end
 local activeApi = API
 local fallbackApi = (type(FALLBACK_API) == "string" and FALLBACK_API ~= "" and FALLBACK_API ~= API) and FALLBACK_API or nil
 local catalogBusy, catalogRetry = false, false
+local catalogFailed, catalogError, catalogAutoRetries, catalogRetryScheduled = false, nil, 0, false
 local loadCatalog, loadFeedbacks, submitFeedback
 local function openPurchaseUrl(targetGameId)
     local targetUrl = Runtime.purchaseUrl(targetGameId)
@@ -135,7 +138,7 @@ local function sendRequest(baseUrl, method, path, body, bearer, allowClosed, tim
     local finished, response = false, nil
     local started = os.clock()
     local thread = task.spawn(function()
-        local headers = {}
+        local headers = { ["Accept-Encoding"] = "identity" }
         if body then headers["Content-Type"] = "application/json" end
         if bearer then headers.Authorization = "Bearer " .. bearer end
         local args = { Url = baseUrl .. path, Method = method, Headers = headers }
@@ -150,13 +153,50 @@ local function sendRequest(baseUrl, method, path, body, bearer, allowClosed, tim
         return nil, "NETWORK_ERROR", started
     end
     if not response then return nil, "NETWORK_ERROR", started end
-    local code = tonumber(response.StatusCode or response.Status or response.status_code) or 0
+    local rawCode = response.StatusCode or response.Status or response.status_code
+    local code = tonumber(rawCode)
+    local rawBody = response.Body or response.body or ""
+    if code == nil then
+        code = (response.Success == true and type(rawBody) == "string" and rawBody ~= "") and 200 or 0
+    end
     if code == 429 then return nil, "RATE_LIMIT_EXCEEDED", started end
     if code >= 500 or code == 0 then return nil, "NETWORK_ERROR", started end
-    local ok, decoded = pcall(Http.JSONDecode, Http, response.Body or response.body or "")
+    local ok, decoded = pcall(Http.JSONDecode, Http, rawBody)
     if not ok or type(decoded) ~= "table" then return nil, "INVALID_RESPONSE", started end
     if code >= 200 and code < 300 and decoded.success == true then return decoded.data, nil, started end
     return nil, type(decoded.error) == "table" and decoded.error.code or "REQUEST_FAILED", started
+end
+
+local function tryHttpGetCatalog(timeoutSeconds)
+    local httpGetFn = type(game.HttpGet) == "function" and game.HttpGet
+        or (type(game.HttpGetAsync) == "function" and game.HttpGetAsync or nil)
+    if not httpGetFn then return nil end
+    local targets = { activeApi }
+    if fallbackApi then
+        local alternate = (activeApi == API) and fallbackApi or API
+        if alternate ~= activeApi then table.insert(targets, alternate) end
+    end
+    for _, baseUrl in ipairs(targets) do
+        if not owner.alive then return nil end
+        local finished, body = false, nil
+        local started = os.clock()
+        local thread = task.spawn(function()
+            local ok, result = pcall(httpGetFn, game, baseUrl .. "/api/hub/catalog")
+            if ok and type(result) == "string" and result ~= "" then body = result end
+            finished = true
+        end)
+        while not finished and owner.alive and os.clock() - started < timeoutSeconds do task.wait(0.05) end
+        if not finished then pcall(task.cancel, thread) end
+        if body then
+            local ok, decoded = pcall(Http.JSONDecode, Http, body)
+            if ok and type(decoded) == "table" and decoded.success == true
+                and type(decoded.data) == "table" and type(decoded.data.scripts) == "table" then
+                activeApi = baseUrl
+                return decoded.data
+            end
+        end
+    end
+    return nil
 end
 
 local function api(method, path, body, bearer, allowClosed)
@@ -193,6 +233,10 @@ login = function(inputKey)
     local key = type(inputKey) == "string" and inputKey ~= "" and inputKey or pendingKey
     inputKey = nil
     key = key:match("^%s*(.-)%s*$")
+    local extractedKey = key:match("RSH_[A-Za-z0-9_%-]+")
+    if extractedKey and #extractedKey == 47 then
+        key = extractedKey
+    end
     if key == "" then setStatus("请先填写 Key") return false end
     local hwidFn = gethwid or getexecutorhwid
     if type(hwidFn) ~= "function" then setStatus("此运行环境缺少 HWID 接口") return false end
@@ -589,6 +633,8 @@ local function buildView(uiContext)
     end
     local currentSection = section("Current", "当前游戏", "当前游戏暂无适配脚本")
     local universalSection = section("Universal", "通用脚本", "暂无通用脚本")
+    local retryCatalogButton = button(list, "RetryCatalog", "↻ 重新加载目录", true)
+    retryCatalogButton.Visible = false
 
     -- 右侧视图 2：全部支持游戏大画廊（3列大图标海报卡片墙）
     local gameNavList = object("ScrollingFrame", {
@@ -887,8 +933,14 @@ local function buildView(uiContext)
         gameNavList.Visible = inGallery
 
         local viewingOther = activeGroup and not activeGroup.isCurrent
+        local showRetryCatalog = #catalog == 0 and catalogFailed and owner.alive
+        retryCatalogButton.Visible = not inGallery and showRetryCatalog
+        retryCatalogButton.Active = not inGallery and showRetryCatalog and not catalogBusy
+        retryCatalogButton.Text = catalogBusy and "正在重新加载…" or "↻ 重新加载目录"
         if viewingOther then
             operationStatus.Text = "非当前游戏脚本已置灰，请进入对应游戏后加载"
+        elseif showRetryCatalog then
+            operationStatus.Text = "目录加载失败：" .. errorText(catalogError) .. (catalogBusy and "（正在重试…）" or "（点击下方按钮重试）")
         else
             operationStatus.Text = verified and statusMessage or "先完成 Key 校验，再选择脚本"
         end
@@ -1105,7 +1157,8 @@ local function buildView(uiContext)
             parts.action.Position = UDim2.fromOffset(12, layout.cardHeight - btnH - 8)
             parts.action.Size = UDim2.new(1, -24, 0, btnH)
         end
-        list.CanvasSize = UDim2.fromOffset(0, layout.gridContentHeight + 16)
+        place(retryCatalogButton, 0, layout.gridContentHeight + 8, 168, 44)
+        list.CanvasSize = UDim2.fromOffset(0, layout.gridContentHeight + (retryCatalogButton.Visible and 64 or 16))
         list.ScrollingEnabled = true
 
         -- 右侧视图 2：全部支持游戏 3 列大画廊（海报墙）
@@ -1247,7 +1300,9 @@ local function buildView(uiContext)
         )
         if group.isCurrent then
             currentSection.title.Text = "当前游戏脚本"
-            currentSection.empty.Text = queryText ~= "" and "没有匹配的当前游戏脚本" or "当前游戏暂无适配脚本"
+            currentSection.empty.Text = (#catalog == 0 and catalogFailed)
+                and ("目录加载失败：" .. errorText(catalogError) .. "，请稍候或点击下方按钮重试")
+                or (queryText ~= "" and "没有匹配的当前游戏脚本" or "当前游戏暂无适配脚本")
             universalSection.empty.Text = queryText ~= "" and "没有匹配的通用脚本" or "暂无通用脚本"
             local curList = queryText ~= "" and Runtime.search(group.scripts, queryText, game.GameId, game.PlaceId) or group.scripts
             local displayCur = (queryText == "" or #curList > 0 or not groupSelfMatches) and curList or group.scripts
@@ -1379,6 +1434,12 @@ local function buildView(uiContext)
     bindClick(buyButton, function()
         triggerPurchase(activeGroup and activeGroup.gameId or nil)
     end)
+    bindClick(retryCatalogButton, function()
+        if not owner.alive or catalogBusy then return end
+        catalogAutoRetries = 0
+        setStatus("正在重新获取目录…")
+        task.spawn(loadCatalog)
+    end)
     if keyBox.FocusLost then
         connect(keyBox.FocusLost, function(enterPressed)
             if enterPressed and loginButton.Active then
@@ -1495,11 +1556,19 @@ loadCatalog = function()
     if not owner.alive then return end
     if catalogBusy then catalogRetry = true return end
     catalogBusy, catalogRetry = true, false
+    refreshView()
     local data, err = api("GET", "/api/hub/catalog")
+    if (not data or type(data.scripts) ~= "table") and (err == "NETWORK_ERROR" or err == "INVALID_RESPONSE") and owner.alive then
+        local httpGetData = tryHttpGetCatalog(8)
+        if httpGetData then
+            data, err = httpGetData, nil
+        end
+    end
     catalogBusy = false
     if not owner.alive then return end
     if data and type(data.scripts) == "table" then
         catalog = data.scripts
+        catalogFailed, catalogError, catalogAutoRetries = false, nil, 0
         for _, script in ipairs(catalog) do
             if type(script.id) == "string" then
                 if loadCounts[script.id] == nil then
@@ -1514,9 +1583,42 @@ loadCatalog = function()
             end
         end
         if view then view.render() end
-        if statusMessage == "正在获取正式目录…" then setStatus("目录已就绪；请先校验 Key，再选择脚本加载") end
-    elseif #catalog == 0 and not token then
-        setStatus("目录下载失败：" .. errorText(err))
+        if statusMessage == "正在获取正式目录…"
+            or statusMessage == "正在重新获取目录…"
+            or statusMessage:find("目录下载失败", 1, true) == 1 then
+            if token and entitlement then
+                setStatus("授权有效 · " .. (entitlement.kind == "MEMBER" and "全游戏会员" or "单游戏 30 天"))
+            else
+                setStatus("目录已就绪；请先校验 Key，再选择脚本加载")
+            end
+        else
+            refreshView()
+        end
+    elseif #catalog == 0 then
+        catalogFailed, catalogError = true, err or "NETWORK_ERROR"
+        if not token then
+            setStatus("目录下载失败：" .. errorText(catalogError))
+        end
+        if view then view.render() else refreshView() end
+        if catalogRetry then
+            task.spawn(loadCatalog)
+        elseif catalogError ~= "RATE_LIMIT_EXCEEDED" and catalogAutoRetries < 3 and not catalogRetryScheduled then
+            catalogAutoRetries += 1
+            local delays = { 3, 6, 12 }
+            local delaySeconds = delays[catalogAutoRetries] or 12
+            catalogRetryScheduled = true
+            task.spawn(function()
+                local waitUntil = os.clock() + delaySeconds
+                while owner.alive and #catalog == 0 and os.clock() < waitUntil do
+                    task.wait(0.1)
+                end
+                catalogRetryScheduled = false
+                if owner.alive and #catalog == 0 and not catalogBusy then
+                    loadCatalog()
+                end
+            end)
+        end
+        return
     end
     if catalogRetry and #catalog == 0 then task.spawn(loadCatalog) end
 end
