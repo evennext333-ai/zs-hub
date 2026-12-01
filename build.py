@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_API_URL = "https://www.zldelf.cloud/api"
-DEFAULT_FALLBACK_API_URL = "https://zs-hub-api.zs-hub-edge.workers.dev"
+DEFAULT_FALLBACK_API_URL = "https://edge.zldelf.cloud"
 PROMETHEUS_COMMIT = "a98c50165f2a53f6d765a82eee60dfea53803445"
 PUBLIC_ASSETS = ("loader.lua", "keys.html", "keys.js", "keys.css")
 

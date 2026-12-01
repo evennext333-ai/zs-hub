@@ -1420,7 +1420,7 @@ check("独立容器挂载、按钮缩放清理与同指触控释放兼容",funct
     assert(fCore.byName("GameNavList").Visible,"触控原地释放正常切换全部游戏画廊")
 end)
 check("主入口网络不可达时自动切换海外 Cloudflare 备用入口并记住可用线路",function()
-    local fallback="https://zs-hub-api.zs-hub-edge.workers.dev"
+    local fallback="https://edge.zldelf.cloud"
     local f=fixture({fallbackApi=fallback,primaryNetworkDown=true})
     untilTrue(function()return f.counter.logins==1 and f.counter.catalogs==1 end)
     assert(f.find("授权有效") and #f.counter.kicks==0)
@@ -1433,7 +1433,7 @@ check("主入口网络不可达时自动切换海外 Cloudflare 备用入口并�
     end
     assert(loadUrl and loadUrl:find(fallback,1,true)==1,"切换成功后后续加载直走可用备用入口")
 end)
-local edge = "https://zs-hub-api.zs-hub-edge.workers.dev"
+local edge = "https://edge.zldelf.cloud"
 local function isEdge(args) return args.Url:find(edge, 1, true) == 1 end
 check("入口返回 HTML 错误页时回退，明确授权错误不跨线路重试",function()
     local f=fixture({fallbackApi=edge,transport=function(args)
@@ -1715,7 +1715,7 @@ check("请求默认声明 identity 防压缩乱码，并兼容缺 StatusCode 的
     assert(sentKey == validKey, "应自动从整段加载代码中提取 47 位 RSH_ 卡密")
 end)
 check("request 加载目录失败时回退 game:HttpGet 并记住可用线路",function()
-    local fallback = "https://zs-hub-api.zs-hub-edge.workers.dev"
+    local fallback = "https://edge.zldelf.cloud"
     local f = fixture({noKey=true, fallbackApi=fallback, primaryNetworkDown=true,
         transport=function(args)
             if args.Url:find("/catalog", 1, true) then return { StatusCode = 0, Body = "" } end
