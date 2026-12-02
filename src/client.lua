@@ -21,8 +21,14 @@ assert(type(kickPlayer) == "function", "运行环境需要支持结束当前游�
 local requestFn = request or http_request or (syn and syn.request) or (http and http.request) or (fluxus and fluxus.request) or httprequest
 assert(type(requestFn) == "function", "运行环境需要支持 HTTPS POST 和请求头")
 assert(type(loadstring) == "function", "运行环境需要支持 loadstring")
+local loadstringFn = loadstring
+assert(type(Crypto) == "table" and type(Crypto.signLogin) == "function", "Hub 加密模块缺失")
+assert(type(CLIENT_KEY_ID) == "string" and CLIENT_KEY_ID ~= "", "Hub 客户端标识缺失")
+assert(type(CLIENT_PEPPER) == "string" and #CLIENT_PEPPER >= 32, "Hub 客户端密钥无效")
 local owner = { alive = true, policy = "background-v1" }
 local token, leaseUntil, sessionId = nil, 0, nil
+local sessionEncKey, sessionMacKey = nil, nil
+local serverTimeAnchor, serverClockAnchor = nil, nil
 local loading, loginBusy, requestSequence = false, false, 0
 local startedScripts = {}
 local endSession, login, run, mountUI
@@ -44,6 +50,11 @@ local errors = {
     HUB_GAME_NOT_MATCHED = "此 Key 与当前游戏或地图不匹配", HUB_GAME_NOT_GRANTED = "此 Key 未包含该游戏",
     HUB_SCRIPT_UNAVAILABLE = "脚本尚未上架", HUB_KEY_EXISTS = "已有 Key，遗失后请在领取页重置",
     HUB_FEEDBACK_INVALID = "评价参数无效", NOT_FOUND = "脚本不存在",
+    HUB_CLIENT_UPGRADE_REQUIRED = "Hub 版本已过期，请重新复制最新入口脚本",
+    HUB_SIGNATURE_INVALID = "客户端校验失败，请重新加载最新 Hub",
+    HUB_CLOCK_SKEW = "设备时间偏差过大，请校准系统时间后重试",
+    HUB_REQUEST_REPLAY = "请求已失效，请重新点击加载",
+    HUB_SCRIPT_SOURCE_UNAVAILABLE = "脚本源暂时不可用，请稍后重试",
     VALIDATION_ERROR = "Key 格式不正确，请粘贴完整的 RSH_ 卡密",
     UPSTREAM_UNAVAILABLE = "服务线路暂时拥堵，请稍后重试",
     NETWORK_ERROR = "网络暂时异常", INVALID_RESPONSE = "服务响应异常",
@@ -222,6 +233,50 @@ local function logout(oldToken)
     end
 end
 
+local function syncServerTime(value)
+    local ts = tonumber(value)
+    if ts and ts > 0 and ts == ts and math.abs(ts) ~= math.huge then
+        serverTimeAnchor = math.floor(ts)
+        serverClockAnchor = os.clock()
+        return true
+    end
+    return false
+end
+
+local function currentUnixSeconds()
+    if serverTimeAnchor ~= nil and serverClockAnchor ~= nil then
+        local elapsed = os.clock() - serverClockAnchor
+        if elapsed < 0 then elapsed = 0 end
+        return math.floor(serverTimeAnchor + elapsed)
+    end
+    if type(DateTime) == "table" and type(DateTime.now) == "function" then
+        local ok, dt = pcall(DateTime.now)
+        if ok and dt and type(dt.UnixTimestampMillis) == "number" then
+            return math.floor(dt.UnixTimestampMillis / 1000)
+        end
+    end
+    if type(os) == "table" and type(os.time) == "function" then
+        local ok, now = pcall(os.time)
+        if ok and type(now) == "number" and now > 0 then return math.floor(now) end
+    end
+    return 0
+end
+
+local nonceCounter = 0
+local function generateHexNonce()
+    nonceCounter += 1
+    local guid = Http:GenerateGUID(false)
+    return Crypto.sha256Hex(tostring(guid) .. ":" .. tostring(nonceCounter) .. ":" .. tostring(os.clock()) .. ":" .. tostring(math.random())):sub(1, 32)
+end
+
+local function syncClockViaPing()
+    local pingData = api("GET", "/api/hub/ping")
+    if type(pingData) == "table" and syncServerTime(pingData.serverTime) then
+        return true
+    end
+    return false
+end
+
 login = function(inputKey)
     if not owner.alive then return false end
     if token then
@@ -252,13 +307,26 @@ login = function(inputKey)
         view.keyBox.PlaceholderText = "请重新输入 Key"
     end
     setStatus("正在校验授权…")
-    local body = { key = key, hwid = hwid, requestId = Http:GenerateGUID(false), universeId = game.GameId, placeId = game.PlaceId }
+    local function buildLoginBody()
+        local reqId = Http:GenerateGUID(false)
+        local cNonce = generateHexNonce()
+        local ts = currentUnixSeconds()
+        local sig = Crypto.signLogin(CLIENT_PEPPER, CLIENT_KEY_ID, key, hwid, reqId, game.GameId, game.PlaceId, cNonce, ts)
+        return {
+            key = key, hwid = hwid, requestId = reqId, universeId = game.GameId, placeId = game.PlaceId,
+            clientKeyId = CLIENT_KEY_ID, clientNonce = cNonce, ts = ts, sig = sig,
+        }, cNonce
+    end
+    local body, clientNonce = buildLoginBody()
     -- 手动结束本局后仍接收已发出的登录结果，再尽力注销晚到的会话。
     local data, err, sent = api("POST", "/api/hub/sessions", body, nil, true)
     if err == "NETWORK_ERROR" and owner.alive then
         data, err, sent = api("POST", "/api/hub/sessions", body, nil, true)
+    elseif err == "HUB_CLOCK_SKEW" and owner.alive and syncClockViaPing() then
+        body, clientNonce = buildLoginBody()
+        data, err, sent = api("POST", "/api/hub/sessions", body, nil, true)
     end
-    body.key, key = nil, nil
+    body.key, body.sig, key = nil, nil, nil
     loginBusy = false
     if view then view.dismissAuthPrompt() end
     if not owner.alive then
@@ -269,13 +337,21 @@ login = function(inputKey)
         setStatus("校验未完成：" .. errorText(err or "INVALID_RESPONSE"))
         return false
     end
+    if type(data.serverNonce) ~= "string" or #data.serverNonce ~= 32 then
+        logout(data.token)
+        setStatus("校验未完成：" .. errorText("INVALID_RESPONSE"))
+        return false
+    end
+    syncServerTime(data.serverTime)
     local valid, deadline = pcall(Runtime.deadline, sent, data.remainingLeaseSeconds)
     if not valid or os.clock() >= deadline then
         logout(data.token)
         setStatus("登录响应已过期，请重新校验")
         return false
     end
+    local derivedEnc, derivedMac = Crypto.deriveSessionKeys(CLIENT_PEPPER, data.sessionId, data.token, clientNonce, data.serverNonce)
     token, sessionId, leaseUntil = data.token, data.sessionId, deadline
+    sessionEncKey, sessionMacKey = derivedEnc, derivedMac
     entitlement = { kind = data.kind, gameId = data.gameId, expiresAt = data.entitlementExpiresAt }
     requestSequence = 0
     setStatus("授权有效 · " .. (data.kind == "MEMBER" and "全游戏会员" or "单游戏 30 天"))
@@ -286,7 +362,7 @@ end
 
 run = function(script)
     if not owner.alive then return end
-    if not token then setStatus("请先校验 Key 后再加载脚本") return end
+    if not token or not sessionEncKey or not sessionMacKey or not sessionId then setStatus("请先校验 Key 后再加载脚本") return end
     if os.clock() >= leaseUntil then terminate("运行租约已到期") return end
     if loading then return end
     if not script.enabled then setStatus("此脚本仍待接入验收") return end
@@ -298,19 +374,48 @@ run = function(script)
     loadingScriptId = script.id
     local invocation = { state = "running" }
     activeRun = invocation
-    local activeToken = token
+    local activeToken, activeSessionId = token, sessionId
+    local activeEncKey, activeMacKey = sessionEncKey, sessionMacKey
     setStatus("正在下载 " .. script.nameZh .. "…")
-    local data, err = api("POST", "/api/hub/scripts/" .. script.id .. "/load", {}, activeToken)
+    local function requestEncryptedLoad()
+        local reqNonce = generateHexNonce()
+        local ts = currentUnixSeconds()
+        local sig = Crypto.signLoad(activeMacKey, script.id, activeSessionId, reqNonce, ts, Crypto.ALG)
+        local resp, reqErr = api("POST", "/api/hub/scripts/" .. script.id .. "/load", {
+            nonce = reqNonce, ts = ts, sig = sig, alg = Crypto.ALG,
+        }, activeToken)
+        return resp, reqErr, reqNonce
+    end
+    local data, err, reqNonce = requestEncryptedLoad()
+    if err == "HUB_CLOCK_SKEW" and owner.alive and token == activeToken and sessionId == activeSessionId and syncClockViaPing() then
+        data, err, reqNonce = requestEncryptedLoad()
+    end
     if not owner.alive or token ~= activeToken then loading = false loadingScriptId = nil return end
     if os.clock() >= leaseUntil then terminate("运行租约已到期") loading = false loadingScriptId = nil return end
-    if not data or type(data.source) ~= "string" then
+    if not data then
         loading = false
         loadingScriptId = nil
         if authorizationErrors[err] then terminate("授权已失效：" .. errorText(err))
         else setStatus("加载失败：" .. errorText(err or "INVALID_RESPONSE")) end
         return
     end
-    local nextCount = tonumber(data.loadCount)
+    local plainJson, decryptErr = Crypto.decryptLoadPayload(activeEncKey, activeMacKey, script.id, activeSessionId, data)
+    local decodedOk, payload = false, nil
+    if plainJson and not decryptErr then
+        decodedOk, payload = pcall(Http.JSONDecode, Http, plainJson)
+    end
+    plainJson = nil
+    if not decodedOk or type(payload) ~= "table"
+        or payload.id ~= script.id
+        or payload.nonce ~= reqNonce
+        or type(payload.source) ~= "string" then
+        payload = nil
+        loading = false
+        loadingScriptId = nil
+        setStatus("加载失败：" .. errorText(decryptErr or "INVALID_RESPONSE"))
+        return
+    end
+    local nextCount = tonumber(payload.loadCount)
     if nextCount and nextCount >= 0 then
         loadCounts[script.id] = math.floor(nextCount)
     else
@@ -318,7 +423,8 @@ run = function(script)
     end
     script.loadCount = loadCounts[script.id]
     refreshView()
-    local compiled, fn = pcall(loadstring, data.source, "=Hub/" .. script.id)
+    local compiled, fn = pcall(loadstringFn, payload.source, "=Hub/" .. script.id)
+    payload = nil
     if not owner.alive then loading = false loadingScriptId = nil return end
     if os.clock() >= leaseUntil then terminate("运行租约已到期") loading = false loadingScriptId = nil return end
     if not compiled or type(fn) ~= "function" then loading = false loadingScriptId = nil setStatus("脚本编译失败") return end
@@ -1934,6 +2040,7 @@ endSession = function(message)
     if not owner.alive then return end
     local oldToken = token
     token, sessionId, leaseUntil = nil, nil, 0
+    sessionEncKey, sessionMacKey = nil, nil
     feedbackLoadedToken, feedbackLoadingToken = nil, nil
     table.clear(myFeedbacks)
     table.clear(feedbackBusy)
@@ -2011,6 +2118,7 @@ loadCatalog = function()
     catalogBusy = false
     if not owner.alive then return end
     if data and type(data.scripts) == "table" then
+        syncServerTime(data.serverTime)
         catalog = data.scripts
         catalogFailed, catalogError, catalogAutoRetries = false, nil, 0
         for _, script in ipairs(catalog) do

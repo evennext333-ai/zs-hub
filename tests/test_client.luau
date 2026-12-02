@@ -5,7 +5,10 @@ local serde = require("@lune/serde")
 local datetime = require("@lune/datetime")
 local task = require("@lune/task")
 local process = require("@lune/process")
+local Crypto = luau.load(fs.readFile("src/crypto.lua"))()
 local Runtime = luau.load(fs.readFile("src/runtime.lua"))()
+local CLIENT_KEY_ID = process.env.HUB_CLIENT_KEY_ID or "hub-dev-local"
+local CLIENT_PEPPER = process.env.HUB_CLIENT_PEPPER or "dev-only-hub-client-pepper-not-for-production-0000"
 local clientSource = fs.readFile(process.env.HUB_TEST_LOADER or "src/client.lua")
 local originalSource = "assert(select('#', ...) == 0, '原脚本不接收 Hub 参数'); counters.starts += 1; return function() counters.cleanups += 1 end"
 local fixtures, passed = {}, 0
@@ -17,7 +20,7 @@ end
 local function fixture(options)
     options = options or {}
     local objects, threads = {}, {}
-    local counter = {logins=0, loads=0, heartbeats=0, deletes=0, loadIds={}, catalogs=0, feedbackLoads=0, feedbackPosts=0, feedbackVotes={}, guiLookups=0, starts=0, cleanups=0, kicks={}, warnings={}, sources={}, openedUrls={}, copiedTexts={}}
+    local counter = {logins=0, loads=0, heartbeats=0, deletes=0, pings=0, loadIds={}, catalogs=0, feedbackLoads=0, feedbackPosts=0, feedbackVotes={}, guiLookups=0, starts=0, cleanups=0, kicks={}, warnings={}, sources={}, rawLoadBodies={}, openedUrls={}, copiedTexts={}}
     local feedbackState = {counts={}, selections={}}
     if type(options.initialFeedbacks)=="table" then
         for id,sel in pairs(options.initialFeedbacks) do feedbackState.selections[id]=sel end
@@ -26,7 +29,10 @@ local function fixture(options)
         delayLogin=options.delayLogin or 0, delayLoad=options.delayLoad or 0,
         delayHeartbeat=options.delayHeartbeat or 0, loginError=options.loginError,
         loadError=options.loadError, heartbeatError=options.heartbeatError, feedbackError=options.feedbackError, feedbackReadError=options.feedbackReadError,
-        networkHeartbeat=options.networkHeartbeat, invalidHeartbeat=options.invalidHeartbeat, loginNetworkOnce=options.loginNetworkOnce}
+        networkHeartbeat=options.networkHeartbeat, invalidHeartbeat=options.invalidHeartbeat, loginNetworkOnce=options.loginNetworkOnce,
+        serverTimeOffset=options.serverTimeOffset or 0, omitCatalogServerTime=options.omitCatalogServerTime, enforceClockSkew=options.enforceClockSkew,
+        tamperLoadTag=options.tamperLoadTag, tamperLoadNonce=options.tamperLoadNonce, tamperLoadId=options.tamperLoadId,
+        sessionClientNonce=nil, sessionServerNonce=nil}
     local hubEnv = {}
     if not options.noKey then hubEnv.HUB_KEY=options.externalKey~=nil and options.externalKey or "RSH_" .. string.rep("a",43) end
     if options.legacyHub then hubEnv.__RSZH_HUB={alive=true,focus=function()error("旧实例不应复用")end} end
@@ -131,6 +137,7 @@ local function fixture(options)
             GenerateGUID=function()generation+=1;return string.format("00000000-0000-4000-8000-%012d",generation)end},
     }
     local environment = {
+        Crypto=Crypto,CLIENT_KEY_ID=CLIENT_KEY_ID,CLIENT_PEPPER=CLIENT_PEPPER,
         Runtime=Runtime,API="https://TARGET",task=taskShim,counters=counter,
         DateTime={fromIsoDate=function(value)return {UnixTimestampMillis=datetime.fromIsoDate(value).unixTimestampMillis}end,
             now=function()counter.dateReads=(counter.dateReads or 0)+1;return {UnixTimestampMillis=server.nowMillis}end},
@@ -205,6 +212,9 @@ local function fixture(options)
     if options.alternateHwid then environment.getexecutorhwid=environment.gethwid end
     if options.noHwid or options.alternateHwid then environment.gethwid=nil end
     local clockShift = 0
+    local function serverNowSec()
+        return math.floor(server.nowMillis / 1000) + math.floor(clockShift) + (server.serverTimeOffset or 0)
+    end
     environment.os=table.clone(os)
     environment.os.clock=function()return os.clock()*(options.fastHeartbeats and 80 or 1)+clockShift end
     local entry={id="hall-7",gameId="demo",nameZh="授权检查",nameEn="Check",enabled=true,universal=false,lifecycle="managed",placeIds={2},universeIds={1},tags={},aliases={},scenario="授权连接 / 状态检查",shortDescription="不应显示这段简介"}
@@ -223,12 +233,17 @@ local function fixture(options)
         end
         if not args.Body then assert(args.Headers["Content-Type"]==nil,"空正文请求不声明 JSON") end
         local data, err, status
-        if args.Url:find("/catalog",1,true) then
+        local isLoadReq = false
+        if args.Url:find("/ping",1,true) then
+            counter.pings+=1
+            data={service="rszh-hub",protocol=2,serverTime=serverNowSec()}
+        elseif args.Url:find("/catalog",1,true) then
             counter.catalogs+=1
             if options.destroyDuringCatalog then
                 for _,o in ipairs(objects)do if o.Name=="RSZH_Hub" and not o.destroyed then o:Destroy()end end
             end
             data={version="hall-fixture",scripts=options.catalog or {entry}}
+            if not server.omitCatalogServerTime then data.serverTime=serverNowSec() end
         elseif args.Url:find("/heartbeat",1,true) then
             counter.heartbeats+=1;local networkFailure=server.networkHeartbeat;task.wait(server.delayHeartbeat)
             if networkFailure then err="NETWORK_ERROR";status=503
@@ -269,24 +284,68 @@ local function fixture(options)
                 data={id=id,helpfulCount=c.helpful,unhelpfulCount=c.unhelpful,selection=nextSel}
             end
         elseif args.Url:find("/load",1,true) then
+            isLoadReq = true
             local id=args.Url:match("/api/hub/scripts/(hall%-%d+)/load$")
-            local exists=false
-            for _,script in ipairs(options.catalog or {entry})do if script.id==id then exists=true end end
-            assert(exists,"仅加载目录中存在的脚本")
+            local targetScript=nil
+            for _,script in ipairs(options.catalog or {entry})do if script.id==id then targetScript=script end end
+            assert(targetScript~=nil,"仅加载目录中存在的脚本")
+            local body=serde.decode("json",args.Body)
+            assert(type(body)=="table" and body.alg==Crypto.ALG,"Protocol v2 load 须声明加密算法")
+            assert(type(body.nonce)=="string" and #body.nonce==32,"Protocol v2 load 须携带 32 位 nonce")
+            assert(type(body.ts)=="number" and body.ts>0,"Protocol v2 load 须携带时间戳")
+            assert(server.sessionClientNonce and server.sessionServerNonce,"load 前应已完成 v2 会话密钥协商")
+            local encKey,macKey=Crypto.deriveSessionKeys(CLIENT_PEPPER,"fixture","HS1.fixture",server.sessionClientNonce,server.sessionServerNonce)
+            local expectedLoadSig=Crypto.signLoad(macKey,id,"fixture",body.nonce,body.ts,body.alg)
+            assert(body.sig==expectedLoadSig,"Protocol v2 load 请求签名不匹配")
             table.insert(counter.loadIds,id)
             counter.loads+=1;task.wait(server.delayLoad);err=server.loadError
-            data={id=id,version=id.."-r1",source=server.source}
+            if not err and server.enforceClockSkew and math.abs(body.ts-serverNowSec())>120 then
+                err="HUB_CLOCK_SKEW";status=401
+            end
+            if not err then
+                server.scriptLoadCounts=server.scriptLoadCounts or {}
+                local nextCount=(server.scriptLoadCounts[id] or tonumber(targetScript.loadCount) or 0)+1
+                server.scriptLoadCounts[id]=nextCount
+                local plainJson=serde.encode("json",{
+                    id=server.tamperLoadId or id,
+                    version=id.."-r1",
+                    source=server.source,
+                    loadCount=nextCount,
+                    nonce=server.tamperLoadNonce or body.nonce,
+                })
+                local ivHex=string.format("%024x",counter.loads)
+                local env=Crypto.encryptLoadPayload(encKey,macKey,id,"fixture",ivHex,plainJson)
+                if server.tamperLoadTag then
+                    env.tag=(env.tag:sub(1,1)=="0" and "1" or "0")..env.tag:sub(2)
+                end
+                data=env
+            end
         elseif args.Method=="DELETE" then counter.deletes+=1;counter.logoutSawKicks=#counter.kicks;data=serde.null
         else
             local body=serde.decode("json",args.Body)
             assert(body.key==(options.expectedKey or "RSH_"..string.rep("a",43)),"仅发送夹具指定 Key")
+            assert(body.clientKeyId==CLIENT_KEY_ID,"Protocol v2 登录须携带 clientKeyId")
+            assert(type(body.clientNonce)=="string" and #body.clientNonce==32,"Protocol v2 登录须携带 32 位 clientNonce")
+            assert(type(body.ts)=="number" and body.ts>0,"Protocol v2 登录须携带时间戳")
+            local expectedLoginSig=Crypto.signLogin(CLIENT_PEPPER,body.clientKeyId,body.key,body.hwid,body.requestId,body.universeId,body.placeId,body.clientNonce,body.ts)
+            assert(body.sig==expectedLoginSig,"Protocol v2 登录请求签名不匹配")
             counter.lastHwid=body.hwid
             counter.logins+=1;task.wait(server.delayLogin);err=server.loginError
             if server.loginNetworkOnce and counter.logins==1 then err="NETWORK_ERROR";status=503 end
-            data={token="HS1.fixture",sessionId="fixture",remainingLeaseSeconds=server.lease,kind=options.kind or "GAME",gameId=options.gameId or "demo",entitlementExpiresAt=options.expiresAt}
+            if not err and server.enforceClockSkew and math.abs(body.ts-serverNowSec())>300 then
+                err="HUB_CLOCK_SKEW";status=401
+            end
+            if not err then
+                local sNonce=string.format("%032x",counter.logins)
+                server.sessionClientNonce=body.clientNonce
+                server.sessionServerNonce=sNonce
+                data={token="HS1.fixture",sessionId="fixture",remainingLeaseSeconds=server.lease,kind=options.kind or "GAME",gameId=options.gameId or "demo",entitlementExpiresAt=options.expiresAt,serverNonce=sNonce,serverTime=serverNowSec(),protocol=2}
+            end
         end
         if err then return {StatusCode=status or 401,Body=serde.encode("json",{success=false,error={code=err}})} end
-        return {StatusCode=200,Body=serde.encode("json",{success=true,data=data})}
+        local rawBody = serde.encode("json",{success=true,data=data})
+        if isLoadReq then table.insert(counter.rawLoadBodies, rawBody) end
+        return {StatusCode=200,Body=rawBody}
     end
     environment.loadstring=function(source)
         table.insert(counter.sources,source)
@@ -1848,6 +1907,45 @@ check("收起后的悬浮按钮支持鼠标/触控拖动、边界限制与防误
     f.byName("RSZH_Hub").AbsoluteSize = rb.Vector2.new(640, 320)
     f.byName("HubViewport"):GetPropertyChangedSignal("AbsoluteSize"):Fire()
     assert(640 + toggle.Position.X.Offset <= 640 - 116 - 8 and toggle.Position.Y.Offset <= 320 - 44 - 8, "屏幕变小时悬浮按钮自动重夹紧不丢失")
+end)
+check("Protocol v2 密文传输保密性、篡改标签与回显不匹配拒绝执行",function()
+    local f = fixture()
+    f.play()
+    untilTrue(function() return f.counter.starts == 1 end)
+    assert(#f.counter.rawLoadBodies == 1)
+    assert(f.counter.rawLoadBodies[1]:find("chacha20-hmac-sha256-v1", 1, true) ~= nil, "load 响应应为加密信封")
+    assert(f.counter.rawLoadBodies[1]:find("原脚本不接收 Hub 参数", 1, true) == nil, "load 传输报文不得包含明文源码")
+    assert(f.counter.sources[1] == originalSource, "客户端内存解密后应准确还原脚本源码")
+
+    local badTag = fixture({tamperLoadTag=true})
+    badTag.play()
+    untilTrue(function() return badTag.byName("SessionStatus").Text:find("服务响应异常", 1, true) ~= nil end)
+    assert(#badTag.counter.sources == 0 and badTag.counter.starts == 0 and #badTag.counter.kicks == 0, "tag 篡改应拒绝执行且不误踢")
+
+    local badNonce = fixture({tamperLoadNonce="00000000000000000000000000000000"})
+    badNonce.play()
+    untilTrue(function() return badNonce.byName("SessionStatus").Text:find("服务响应异常", 1, true) ~= nil end)
+    assert(#badNonce.counter.sources == 0 and badNonce.counter.starts == 0, "回显 nonce 不匹配应拒绝执行")
+
+    local badId = fixture({tamperLoadId="hall-999"})
+    badId.play()
+    untilTrue(function() return badId.byName("SessionStatus").Text:find("服务响应异常", 1, true) ~= nil end)
+    assert(#badId.counter.sources == 0 and badId.counter.starts == 0, "回显 scriptId 不匹配应拒绝执行")
+end)
+check("Protocol v2 时钟偏差自动经 /api/hub/ping 校准并重试登录与加载",function()
+    local f = fixture({omitCatalogServerTime=true, enforceClockSkew=true, serverTimeOffset=1000})
+    untilTrue(function() return f.byName("SessionStatus").Text:find("授权有效", 1, true) ~= nil end)
+    assert(f.counter.logins == 2 and f.counter.pings == 1, "登录遇 HUB_CLOCK_SKEW 应自动调 ping 校时后重试")
+
+    f.server.serverTimeOffset = 2200
+    f.play()
+    untilTrue(function() return f.counter.starts == 1 end)
+    assert(f.counter.loads == 2 and f.counter.pings == 2, "加载遇 HUB_CLOCK_SKEW 应自动调 ping 校时后重试")
+end)
+check("Protocol v2 客户端版本过旧返回 426 时展示明确升级提示",function()
+    local f = fixture({loginError="HUB_CLIENT_UPGRADE_REQUIRED"})
+    assert(f.byName("SessionStatus").Text:find("Hub 版本已过期", 1, true) ~= nil)
+    assert(#f.counter.kicks == 0 and f.counter.loads == 0)
 end)
 print("通过："..passed.." 项界面/监控解耦、原样加载、授权失效断开与竞态回归；Kick 为本地替身")
 

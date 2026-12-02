@@ -27,7 +27,13 @@ class PublishTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(tool), "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "init: 初始化混淆器测试夹具"], check=True)
             output = Path(directory) / "public"
             with self.assertRaises(ValueError):
-                publish.prepare("https://www.zldelf.cloud/api", output, tool)
+                publish.prepare(
+                    "https://www.zldelf.cloud/api",
+                    output,
+                    tool,
+                    client_key_id="hub-test-prod",
+                    client_pepper="p" * 40,
+                )
             self.assertFalse(output.exists())
 
     @unittest.skipUnless(os.environ.get("HUB_PROMETHEUS_DIR"), "需提供固定版本混淆器路径")
@@ -44,11 +50,14 @@ class PublishTests(unittest.TestCase):
                 sys.executable, str(clone / "publish.py"), "--output", str(output),
                 "--prometheus-dir", os.environ["HUB_PROMETHEUS_DIR"],
                 "--lua-bin", os.environ.get("HUB_LUA_BIN", "lua5.1"),
+                "--client-key-id", os.environ.get("HUB_CLIENT_KEY_ID", "hub-ci-test"),
+                "--client-pepper", os.environ.get("HUB_CLIENT_PEPPER", "ci-test-client-pepper-with-at-least-32-bytes"),
             ], cwd=directory, check=True, capture_output=True)
             self.assertEqual({path.name for path in output.iterdir()}, publish.PUBLIC_FILES)
             loader = (output / "loader.lua").read_text()
             self.assertNotIn("local pendingKey", loader)
             self.assertNotIn("local API =", loader)
+            self.assertNotIn("local CLIENT_PEPPER", loader)
             self.assertFalse((output / "scripts").exists())
             self.assertFalse((output / "manifest.json").exists())
             notice = (output / "NOTICE.txt").read_text()

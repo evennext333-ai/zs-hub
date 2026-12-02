@@ -64,6 +64,7 @@ jobs:
           HUB_PROMETHEUS_DIR: ${{ runner.temp }}/prometheus
         run: |
           python3 -m unittest discover -s tests -p 'test_*.py'
+          lune run tests/test_crypto.luau
           lune run tests/test_runtime.luau
           lune run tests/test_client.luau
           node --check src/keys.js
@@ -72,6 +73,8 @@ jobs:
         env:
           HUB_SOURCE_REPOSITORY: ${{ github.repository }}
           HUB_SOURCE_COMMIT: ${{ steps.version.outputs.source_sha }}
+          HUB_CLIENT_KEY_ID: ${{ secrets.HUB_CLIENT_KEY_ID }}
+          HUB_CLIENT_PEPPER: ${{ secrets.HUB_CLIENT_PEPPER }}
         run: |
           python3 build.py --prometheus-dir "$RUNNER_TEMP/prometheus" --output "$RUNNER_TEMP/hub-package"
           python3 publish.py --prometheus-dir "$RUNNER_TEMP/prometheus" --output "$RUNNER_TEMP/hub-public"
@@ -81,6 +84,8 @@ jobs:
       - name: Test generated loader
         env:
           HUB_TEST_LOADER: ${{ runner.temp }}/hub-public/loader.lua
+          HUB_CLIENT_KEY_ID: ${{ secrets.HUB_CLIENT_KEY_ID }}
+          HUB_CLIENT_PEPPER: ${{ secrets.HUB_CLIENT_PEPPER }}
         run: |
           lune run tests/test_client.luau
           HUB_TEST_STARVE_WATCHDOG=1 lune run tests/test_client.luau

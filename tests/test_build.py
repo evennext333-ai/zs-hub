@@ -21,6 +21,9 @@ class BuildTests(unittest.TestCase):
             source = (output / "loader.lua").read_text()
             self.assertIn('local API = [[https://www.zldelf.cloud]]', source)
             self.assertIn(f'local FALLBACK_API = [[{build.DEFAULT_FALLBACK_API_URL}]]', source)
+            self.assertIn(f'local CLIENT_KEY_ID = [[{build.DEFAULT_DEV_CLIENT_KEY_ID}]]', source)
+            self.assertIn(f'local CLIENT_PEPPER = [[{build.DEFAULT_DEV_CLIENT_PEPPER}]]', source)
+            self.assertIn('local Crypto = (function()', source)
             self.assertNotIn("/api/api", source)
 
     def test_public_bundle_has_only_static_assets_and_checked_metadata(self):
@@ -29,6 +32,10 @@ class BuildTests(unittest.TestCase):
             metadata = build.build(build.DEFAULT_API_URL, output)
             self.assertEqual({p.name for p in output.iterdir()}, set(build.PUBLIC_ASSETS) | {"hub.json"})
             self.assertEqual(json.loads((output / "hub.json").read_text()), metadata)
+            self.assertEqual(metadata["clientKeyId"], build.DEFAULT_DEV_CLIENT_KEY_ID)
+            self.assertEqual(metadata["protocol"], 2)
+            self.assertNotIn("pepper", json.dumps(metadata).lower())
+            self.assertNotIn(build.DEFAULT_DEV_CLIENT_PEPPER, json.dumps(metadata))
             for name, digest in metadata["files"].items():
                 self.assertEqual(hashlib.sha256((output / name).read_bytes()).hexdigest(), digest)
             with self.assertRaises(ValueError):
@@ -59,9 +66,39 @@ class BuildTests(unittest.TestCase):
             output = Path(directory) / "failed"
             with patch.object(build, "obfuscate", side_effect=ValueError("fixture failure")):
                 with self.assertRaises(ValueError):
-                    build.build(build.DEFAULT_API_URL, output, Path(directory))
+                    build.build(
+                        build.DEFAULT_API_URL,
+                        output,
+                        Path(directory),
+                        client_key_id="hub-test-prod",
+                        client_pepper="p" * 40,
+                    )
             self.assertFalse(output.exists())
             self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_obfuscated_build_rejects_missing_short_or_default_credentials(self):
+        cases = [
+            (None, None),
+            ("", ""),
+            (build.DEFAULT_DEV_CLIENT_KEY_ID, build.DEFAULT_DEV_CLIENT_PEPPER),
+            ("hub-prod", build.DEFAULT_DEV_CLIENT_PEPPER),
+            (build.DEFAULT_DEV_CLIENT_KEY_ID, "p" * 40),
+            ("hub-prod", "too-short-pepper"),
+            ("bad key id!", "p" * 40),
+        ]
+        for key_id, pepper in cases:
+            with self.subTest(key_id=key_id, pepper=pepper), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "rejected"
+                with patch.dict("os.environ", {"HUB_CLIENT_KEY_ID": "", "HUB_CLIENT_PEPPER": ""}):
+                    with self.assertRaises(ValueError):
+                        build.build(
+                            build.DEFAULT_API_URL,
+                            output,
+                            Path(directory),
+                            client_key_id=key_id,
+                            client_pepper=pepper,
+                        )
+                self.assertFalse(output.exists())
 
     def test_fallback_can_be_disabled_or_deduplicated_and_rejects_unsafe_urls(self):
         for fallback in ("", build.DEFAULT_API_URL):

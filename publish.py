@@ -13,14 +13,15 @@ PUBLIC_FILES = {"loader.lua", "NOTICE.txt", "SHA256SUMS"}
 LOADER_URL = "https://github.com/evennext333-ai/zs-hub/releases/latest/download/loader.lua"
 
 
-def prepare(api, output, prometheus_dir, lua="lua5.1"):
+def prepare(api, output, prometheus_dir, lua="lua5.1", client_key_id=None, client_pepper=None):
     output = Path(output).resolve()
     if output.exists():
         raise ValueError("公开发布目录已存在，请使用新目录")
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".hub-public-", dir=output.parent))
     try:
-        manifest = build(api, staging / "hub-build", prometheus_dir, lua)
+        manifest = build(api, staging / "hub-build", prometheus_dir, lua,
+                         client_key_id=client_key_id, client_pepper=client_pepper)
         public = staging / "public"
         public.mkdir()
         shutil.copyfile(staging / "hub-build/loader.lua", public / "loader.lua")
@@ -55,12 +56,15 @@ def prepare(api, output, prometheus_dir, lua="lua5.1"):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--api-url", default=DEFAULT_API_URL)
+    parser.add_argument("--client-key-id", default=None)
+    parser.add_argument("--client-pepper", default=None)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--prometheus-dir", type=Path, required=True)
     parser.add_argument("--lua-bin", default="lua5.1")
     args = parser.parse_args()
     try:
-        version = prepare(args.api_url, args.output, args.prometheus_dir, args.lua_bin)
+        version = prepare(args.api_url, args.output, args.prometheus_dir, args.lua_bin,
+                          args.client_key_id, args.client_pepper)
         print(f"公开 Hub {version} 已构建：{args.output.resolve()}")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"公开构建失败：{error}\n")
