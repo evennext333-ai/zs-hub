@@ -454,6 +454,7 @@ local function buildView(uiContext)
         text = Color3.fromRGB(240, 243, 250), muted = Color3.fromRGB(158, 170, 190),
         disabledText = Color3.fromRGB(98, 108, 126),
         accent = Color3.fromRGB(240, 100, 75), ink = Color3.fromRGB(39, 19, 15),
+        accentBg = Color3.fromRGB(54, 30, 28), accentBorder = Color3.fromRGB(96, 54, 48),
         success = Color3.fromRGB(115, 205, 166), successBg = Color3.fromRGB(27, 56, 46),
         danger = Color3.fromRGB(244, 164, 164), dangerBg = Color3.fromRGB(72, 34, 38),
     }
@@ -582,6 +583,64 @@ local function buildView(uiContext)
     navCountLabel.Visible = false
     local gameSearchBox = input(panel, "GameSearchInput", "搜索游戏或脚本名称…")
 
+    -- 右侧主舞台顶部：每日更新单行紧凑上下滚动条（点击直达脚本/游戏，右侧可展开全部更新）
+    local dailyUpdateBar = rounded(object("Frame", {
+        Name = "DailyUpdateBar", BackgroundColor3 = colors.surface, BorderSizePixel = 0,
+        ClipsDescendants = true, Visible = false, ZIndex = 4,
+    }, panel), 9)
+    outline(dailyUpdateBar, colors.accentBorder)
+    local dailyUpdateBadge = rounded(text(dailyUpdateBar, "DailyUpdateBadge", "🔥 每日更新", 10, colors.accent), 6)
+    dailyUpdateBadge.Font = Enum.Font.GothamBold
+    dailyUpdateBadge.BackgroundTransparency = 0
+    dailyUpdateBadge.BackgroundColor3 = colors.accentBg
+    dailyUpdateBadge.TextXAlignment = Enum.TextXAlignment.Center
+    dailyUpdateBadge.TextYAlignment = Enum.TextYAlignment.Center
+    dailyUpdateBadge.TextWrapped = false
+    dailyUpdateBadge.ZIndex = 5
+    local dailyUpdateViewport = object("TextButton", {
+        Name = "DailyUpdateViewport", Text = "", BackgroundTransparency = 1, BorderSizePixel = 0,
+        ClipsDescendants = true, Active = true, Selectable = true, AutoButtonColor = false, ZIndex = 5,
+    }, dailyUpdateBar)
+    local function createTickerSlot(slotName)
+        local slot = object("Frame", {
+            Name = slotName, BackgroundTransparency = 1, BorderSizePixel = 0,
+            Size = UDim2.fromScale(1, 1), ZIndex = 5,
+        }, dailyUpdateViewport)
+        local tag = rounded(text(slot, slotName .. "_Tag", "更新", 10, colors.accent), 4)
+        tag.Font = Enum.Font.GothamBold
+        tag.BackgroundTransparency = 0
+        tag.BackgroundColor3 = colors.accentBg
+        tag.TextXAlignment = Enum.TextXAlignment.Center
+        tag.TextYAlignment = Enum.TextYAlignment.Center
+        tag.TextWrapped = false
+        tag.ZIndex = 5
+        local summary = text(slot, slotName .. "_Summary", "", 11, colors.text)
+        summary.Font = Enum.Font.GothamMedium
+        summary.TextWrapped = false
+        summary.TextYAlignment = Enum.TextYAlignment.Center
+        summary.ZIndex = 5
+        local timeLabel = text(slot, slotName .. "_Time", "", 10, colors.muted)
+        timeLabel.TextWrapped = false
+        timeLabel.TextXAlignment = Enum.TextXAlignment.Right
+        timeLabel.TextYAlignment = Enum.TextYAlignment.Center
+        timeLabel.ZIndex = 5
+        return { root = slot, tag = tag, summary = summary, timeLabel = timeLabel }
+    end
+    local tickerSlotA = createTickerSlot("DailyUpdateSlotA")
+    local tickerSlotB = createTickerSlot("DailyUpdateSlotB")
+    tickerSlotB.root.Visible = false
+    local dailyUpdateCounter = text(dailyUpdateBar, "DailyUpdateCounter", "1/1", 10, colors.muted)
+    dailyUpdateCounter.TextXAlignment = Enum.TextXAlignment.Right
+    dailyUpdateCounter.TextYAlignment = Enum.TextYAlignment.Center
+    dailyUpdateCounter.TextWrapped = false
+    dailyUpdateCounter.ZIndex = 5
+    local dailyUpdateAllBtn = rounded(object("TextButton", {
+        Name = "DailyUpdateAllBtn", BackgroundColor3 = colors.surfaceElevated, TextColor3 = colors.accent,
+        Font = Enum.Font.GothamMedium, TextSize = 10, TextScaled = false, Text = "全部 ›",
+        Active = true, Selectable = true, AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 6,
+    }, dailyUpdateBar), 6)
+    outline(dailyUpdateAllBtn, colors.border)
+
     -- 右侧视图 1：所选游戏的详情横幅卡片 + 脚本三列网格
     local gameDetailCard = rounded(object("Frame", { Name = "GameDetailCard", BackgroundColor3 = colors.surface, BorderSizePixel = 0 }, panel), 12)
     outline(gameDetailCard)
@@ -683,9 +742,39 @@ local function buildView(uiContext)
     place(promptValidate, 184, 136, 156, 44)
     local promptGameId = nil
 
+    -- 每日更新完整记录弹窗（点击轮播条右侧“全部 ›”展开）
+    local updateModal = object("TextButton", { Name = "UpdateListOverlay", Text = "", AutoButtonColor = false,
+        BackgroundColor3 = Color3.fromRGB(0, 0, 0), BackgroundTransparency = 0.35, BorderSizePixel = 0,
+        Size = UDim2.fromScale(1, 1), Visible = false, Active = true, Modal = true, ZIndex = 50 }, panel)
+    local updatePanel = rounded(object("Frame", { Name = "UpdateListPanel", AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(480, 360),
+        BackgroundColor3 = colors.surface, BorderSizePixel = 0, Active = true, ZIndex = 51 }, updateModal), 12)
+    outline(updatePanel)
+    local updateModalTitle = text(updatePanel, "UpdateModalTitle", "🔥 每日更新", 16)
+    updateModalTitle.Font, updateModalTitle.ZIndex = Enum.Font.GothamBold, 52
+    local updateModalSub = text(updatePanel, "UpdateModalSub", "最近更新脚本 · 点击直达对应游戏", 11, colors.muted)
+    updateModalSub.ZIndex = 52
+    local updateModalClose = rounded(object("TextButton", {
+        Name = "UpdateModalClose", BackgroundColor3 = colors.surfaceElevated, TextColor3 = colors.text,
+        Font = Enum.Font.GothamMedium, TextSize = 12, TextScaled = false, Text = "关闭",
+        Active = true, Selectable = true, AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 53,
+    }, updatePanel), 7)
+    outline(updateModalClose, colors.border)
+    local updateListScroll = object("ScrollingFrame", {
+        Name = "UpdateListScroll", BackgroundTransparency = 1, BorderSizePixel = 0,
+        ScrollBarThickness = 3, ScrollBarImageColor3 = colors.border,
+        ScrollingDirection = Enum.ScrollingDirection.Y, AutomaticCanvasSize = Enum.AutomaticSize.None,
+        CanvasSize = UDim2.new(), ClipsDescendants = true, ZIndex = 52,
+    }, updatePanel)
+    local updateRows = {}
+
     local cards, cardParts = {}, {}
     local navButtons, navParts = {}, {}
     local groups, activeGroup = {}, nil
+    local recentUpdates, todayUpdateCount = {}, 0
+    local tickerIndex, tickerActiveSlot, tickerHovering, tickerTransitioning = 1, tickerSlotA, false, false
+    local highlightedScriptId, highlightToken = nil, 0
+    local suppressSearchRender = false
     local lastViewportW, lastViewportH = 1040, 720
     local currentView = { context = uiContext, status = status, keyBox = keyBox }
     local function closeUI()
@@ -931,6 +1020,7 @@ local function buildView(uiContext)
         list.Visible = not inGallery
         backToGalleryBtn.Visible = not inGallery and (activeGroup ~= nil and not activeGroup.isCurrent)
         gameNavList.Visible = inGallery
+        dailyUpdateBar.Visible = #recentUpdates > 0
 
         local viewingOther = activeGroup and not activeGroup.isCurrent
         local showRetryCatalog = #catalog == 0 and catalogFailed and owner.alive
@@ -963,6 +1053,9 @@ local function buildView(uiContext)
             card.Selectable = canInteract
             card.AutoButtonColor = false
             card.BackgroundColor3 = playableHere and colors.surface or colors.surfaceDisabled
+            local isHighlighted = highlightedScriptId ~= nil and highlightedScriptId == script.id
+            parts.cardStroke.Color = isHighlighted and colors.accent or colors.border
+            parts.cardStroke.Thickness = isHighlighted and 2 or 1
             local needsKey = script.requiresKey == true
             parts.keyBadge.Text = Runtime.keyBadgeText(script)
             parts.keyBadge.TextColor3 = not playableHere and colors.disabledText or (needsKey and colors.accent or (script.requiresKey == false and colors.success or colors.muted))
@@ -1060,7 +1153,8 @@ local function buildView(uiContext)
             lastViewportH = math.min(720, gui.AbsoluteSize.Y * 0.9 - 40)
         end
         local showUniversal = not activeGroup or activeGroup.isCurrent
-        local layout = Runtime.layout(lastViewportW, lastViewportH, currentSection.size, universalSection.size, #navButtons, showUniversal)
+        local hasDailyUpdates = #recentUpdates > 0
+        local layout = Runtime.layout(lastViewportW, lastViewportH, currentSection.size, universalSection.size, #navButtons, showUniversal, hasDailyUpdates)
         currentLayout = layout
         panel.Size = UDim2.fromOffset(layout.width, layout.height)
         uiScale.Scale = layout.scale
@@ -1100,20 +1194,56 @@ local function buildView(uiContext)
         local searchW = math.max(120, layout.left + layout.mainWidth - searchLeft)
         place(gameSearchBox, searchLeft, layout.mainTop, searchW, layout.navBarHeight)
 
+        -- 右侧顶部：每日更新紧凑滚动轮播条
+        dailyUpdateBar.Visible = hasDailyUpdates
+        if hasDailyUpdates then
+            local barW, barH = layout.mainWidth, layout.tickerHeight
+            place(dailyUpdateBar, layout.left, layout.tickerTop, barW, barH)
+            local c = layout.compact
+            local badgeW = c and 76 or 108
+            local allBtnW = c and 44 or 52
+            local counterW = c and 26 or 30
+            local badgeH = c and 20 or 22
+            local badgeY = math.floor((barH - badgeH) / 2)
+            dailyUpdateBadge.TextSize = c and 10 or 11
+            dailyUpdateBadge.Text = todayUpdateCount > 0
+                and (c and ("🔥 今日+" .. tostring(todayUpdateCount)) or ("🔥 每日更新 +" .. tostring(todayUpdateCount)))
+                or (c and "🔥 近期更新" or "🔥 每日更新")
+            place(dailyUpdateBadge, 6, badgeY, badgeW, badgeH)
+            place(dailyUpdateAllBtn, barW - allBtnW - 6, badgeY, allBtnW, badgeH)
+            place(dailyUpdateCounter, barW - allBtnW - counterW - 10, 0, counterW, barH)
+            local vpX = 6 + badgeW + 8
+            local vpW = math.max(80, barW - allBtnW - counterW - 14 - vpX)
+            place(dailyUpdateViewport, vpX, 0, vpW, barH)
+            local tagW = 32
+            local tagH = c and 17 or 18
+            local tagY = math.floor((barH - tagH) / 2)
+            local timeW = c and 56 or 66
+            local sumW = math.max(40, vpW - tagW - timeW - 10)
+            for _, slot in ipairs({ tickerSlotA, tickerSlotB }) do
+                slot.summary.TextSize = c and 11 or 12
+                slot.timeLabel.TextSize = c and 10 or 11
+                place(slot.tag, 0, tagY, tagW, tagH)
+                place(slot.summary, tagW + 6, 0, sumW, barH)
+                place(slot.timeLabel, vpW - timeW, 0, timeW, barH)
+            end
+        end
+
         -- 右侧视图 1：游戏详情横幅卡片
         local dTop = layout.detailTop
+        local dCompact = layout.compact
         place(gameDetailCard, layout.left, dTop, layout.mainWidth, layout.detailHeight)
-        place(gamePlaceholder, layout.left + 12, dTop + 10, 44, 44)
-        place(gameImage, layout.left + 12, dTop + 10, 44, 44)
+        place(gamePlaceholder, layout.left + 12, dTop + (dCompact and 8 or 10), 44, 44)
+        place(gameImage, layout.left + 12, dTop + (dCompact and 8 or 10), 44, 44)
         local rightActionsW = (activeGroup and not activeGroup.isCurrent) and 230 or 154
-        place(libraryTitle, layout.left + 66, dTop + 6, math.max(80, layout.mainWidth - 66 - rightActionsW), 20)
+        place(libraryTitle, layout.left + 66, dTop + (dCompact and 5 or 6), math.max(80, layout.mainWidth - 66 - rightActionsW), dCompact and 19 or 20)
         if activeGroup and not activeGroup.isCurrent then
             place(backToGalleryBtn, layout.left + layout.mainWidth - 224, dTop + 7, 72, 22)
         end
         place(gameMatchBadge, layout.left + layout.mainWidth - 146, dTop + 7, 64, 20)
         place(countLabel, layout.left + layout.mainWidth - 78, dTop + 8, 66, 20)
-        place(gameNameEn, layout.left + 66, dTop + 26, layout.mainWidth - 78, 16)
-        place(operationStatus, layout.left + 66, dTop + 42, layout.mainWidth - 78, 16)
+        place(gameNameEn, layout.left + 66, dTop + (dCompact and 24 or 26), layout.mainWidth - 78, 16)
+        place(operationStatus, layout.left + 66, dTop + (dCompact and 40 or 42), layout.mainWidth - 78, 16)
 
         -- 右侧视图 1：脚本三列网格区
         place(list, layout.left, layout.gridTop, layout.mainWidth, layout.gridHeight)
@@ -1137,29 +1267,61 @@ local function buildView(uiContext)
         for _, card in ipairs(cards) do
             local parts = cardParts[card]
             local c = layout.compact
+            local innerW = layout.cellWidth - 24
+            parts.title.TextSize = c and 14 or 15
             parts.title.Position = UDim2.fromOffset(12, c and 28 or 32)
-            parts.title.Size = UDim2.new(1, -24, 0, c and 30 or 34)
-            parts.scenario.Position = UDim2.fromOffset(12, c and 60 or 68)
-            parts.scenario.Size = UDim2.new(1, -24, 0, c and 18 or 24)
-            local voteBtnW = c and 32 or (layout.cellWidth >= 220 and 46 or 40)
-            local voteGap = c and 4 or 6
-            local voteTotalW = voteBtnW * 2 + voteGap
-            local rowY = c and 78 or 92
-            local rowH = c and 18 or 20
-            local countW = math.max(36, layout.cellWidth - 24 - voteTotalW - 4)
-            parts.loadCount.Position = UDim2.fromOffset(12, rowY)
-            parts.loadCount.Size = UDim2.fromOffset(countW, rowH)
-            parts.voteHelpful.Position = UDim2.fromOffset(layout.cellWidth - 12 - voteTotalW, rowY)
-            parts.voteHelpful.Size = UDim2.fromOffset(voteBtnW, rowH)
-            parts.voteUnhelpful.Position = UDim2.fromOffset(layout.cellWidth - 12 - voteBtnW, rowY)
-            parts.voteUnhelpful.Size = UDim2.fromOffset(voteBtnW, rowH)
+            parts.title.Size = UDim2.new(1, -24, 0, c and 28 or 32)
+            parts.scenario.TextSize = c and 11 or 12
+            parts.scenario.Position = UDim2.fromOffset(12, c and 58 or 66)
+            parts.scenario.Size = UDim2.new(1, -24, 0, c and 16 or 18)
+            -- 执行次数独占一行，窄卡三列模式下也可完整展示不截断
+            local countY = c and 77 or 88
+            local countH = c and 16 or 18
+            parts.loadCount.TextSize = c and 11 or 12
+            parts.loadCount.Position = UDim2.fromOffset(12, countY)
+            parts.loadCount.Size = UDim2.fromOffset(innerW, countH)
+            -- 好评/差评按钮独占第二行，等宽平分便于触控
+            local voteGap = c and 6 or 8
+            local voteBtnW = math.max(36, math.floor((innerW - voteGap) / 2))
+            local voteY = c and 97 or 110
+            local voteH = c and 20 or 22
+            parts.voteHelpful.TextSize = c and 10 or 11
+            parts.voteHelpful.Position = UDim2.fromOffset(12, voteY)
+            parts.voteHelpful.Size = UDim2.fromOffset(voteBtnW, voteH)
+            parts.voteUnhelpful.TextSize = c and 10 or 11
+            parts.voteUnhelpful.Position = UDim2.fromOffset(12 + innerW - voteBtnW, voteY)
+            parts.voteUnhelpful.Size = UDim2.fromOffset(voteBtnW, voteH)
+            -- 评价行与加载主按钮之间保持 12px 呼吸间距及轻分割线
             local btnH = c and 28 or 32
-            parts.action.Position = UDim2.fromOffset(12, layout.cardHeight - btnH - 8)
+            local btnY = layout.cardHeight - btnH - (c and 9 or 10)
+            local dividerY = math.floor((voteY + voteH + btnY) / 2)
+            parts.divider.Position = UDim2.fromOffset(12, dividerY)
+            parts.divider.Size = UDim2.fromOffset(innerW, 1)
+            parts.action.Position = UDim2.fromOffset(12, btnY)
             parts.action.Size = UDim2.new(1, -24, 0, btnH)
         end
         place(retryCatalogButton, 0, layout.gridContentHeight + 8, 168, 44)
         list.CanvasSize = UDim2.fromOffset(0, layout.gridContentHeight + (retryCatalogButton.Visible and 64 or 16))
         list.ScrollingEnabled = true
+
+        -- 每日更新完整弹窗自适应尺寸
+        local modalW = layout.compact and 440 or 540
+        local modalH = layout.compact and 340 or 440
+        updatePanel.Size = UDim2.fromOffset(modalW, modalH)
+        place(updateModalTitle, 18, 14, modalW - 96, 22)
+        place(updateModalSub, 18, 38, modalW - 96, 16)
+        place(updateModalClose, modalW - 72, 14, 56, 30)
+        place(updateListScroll, 14, 62, modalW - 28, modalH - 76)
+        local rowW = modalW - 36
+        for i, rowInfo in ipairs(updateRows) do
+            place(rowInfo.btn, 0, (i - 1) * 50, rowW, 44)
+            place(rowInfo.tag, 10, 13, 34, 18)
+            place(rowInfo.title, 52, 6, math.max(80, rowW - 160), 17)
+            place(rowInfo.game, 52, 24, math.max(80, rowW - 160), 14)
+            place(rowInfo.time, rowW - 102, 7, 92, 15)
+            place(rowInfo.go, rowW - 102, 24, 92, 14)
+        end
+        updateListScroll.CanvasSize = UDim2.fromOffset(0, math.max(0, #updateRows * 50 + 4))
 
         -- 右侧视图 2：全部支持游戏 3 列大画廊（海报墙）
         place(gameNavList, layout.left, layout.galleryTop, layout.mainWidth, layout.galleryHeight)
@@ -1205,7 +1367,7 @@ local function buildView(uiContext)
     bindClick(collapseButton, function() dragInput = nil panel.Visible = false toggle.Visible = true end)
     bindClick(toggle, function() panel.Visible = true toggle.Visible = false end)
 
-    local renderGroup, renderNav
+    local renderGroup, renderNav, refreshRecentUpdates
     local function createCard(script, sec, playableHere)
         sec.size += 1
         local category = script.universal and "通用脚本" or (playableHere and "当前游戏" or "其他游戏")
@@ -1216,7 +1378,7 @@ local function buildView(uiContext)
             BackgroundColor3 = playableHere and colors.surface or colors.surfaceDisabled, BorderSizePixel = 0,
         }, sec.content), 12)
         card.ClipsDescendants = true
-        outline(card)
+        local cardStroke = outline(card)
         if not script.universal then
             object("Frame", {
                 Name = "CurrentRail", Position = UDim2.fromOffset(0, 12), Size = UDim2.fromOffset(3, 20),
@@ -1262,6 +1424,10 @@ local function buildView(uiContext)
         bindClick(voteUnhelpful, function()
             requestFeedback(script, "UNHELPFUL")
         end, { isChildAction = true })
+        local divider = object("Frame", {
+            Name = "CardDivider", BackgroundColor3 = colors.border, BackgroundTransparency = 0.55,
+            BorderSizePixel = 0, Active = false, Selectable = false,
+        }, card)
         local action = rounded(text(card, "CardAction", available and "▶ 点击加载" or (not playableHere and "非当前游戏" or "待上架"), 12, available and colors.accent or colors.disabledText), 7)
         action.Font = Enum.Font.GothamBold
         action.BackgroundTransparency = 0
@@ -1274,7 +1440,7 @@ local function buildView(uiContext)
             requestScript(script)
         end, { ignoreChildClick = true, exclude = { voteHelpful, voteUnhelpful } })
         cardParts[card] = {
-            title = title, scenario = scenario, loadCount = loadCount,
+            title = title, scenario = scenario, loadCount = loadCount, divider = divider, cardStroke = cardStroke,
             voteHelpful = voteHelpful, voteHelpfulStroke = voteHelpfulStroke,
             voteUnhelpful = voteUnhelpful, voteUnhelpfulStroke = voteUnhelpfulStroke,
             action = action, actionStroke = actionStroke, keyBadge = keyBadge, script = script,
@@ -1412,8 +1578,206 @@ local function buildView(uiContext)
             end
             targetGroup = targetGroup or currentEntry
         end
+        if refreshRecentUpdates then refreshRecentUpdates() end
         renderGroup(targetGroup, true)
     end
+
+    local jumpToUpdateItem
+    local function fillTickerSlot(slot, item)
+        if not item then
+            slot.tag.Text = ""
+            slot.summary.Text = ""
+            slot.timeLabel.Text = ""
+            return
+        end
+        local isNew = item.kind == "new"
+        slot.tag.Text = item.kindLabel
+        slot.tag.BackgroundColor3 = isNew and colors.successBg or colors.accentBg
+        slot.tag.TextColor3 = isNew and colors.success or colors.accent
+        slot.summary.Text = item.gameName .. " · " .. item.scriptName
+        slot.timeLabel.Text = item.timeText
+    end
+    local function slideTicker(item, targetPos, duration)
+        local ok = pcall(function()
+            local ts = game:GetService("TweenService")
+            if ts and TweenInfo and TweenInfo.new then
+                local tw = ts:Create(item, TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Position = targetPos })
+                tw:Play()
+                return
+            end
+            error("no tween")
+        end)
+        if not ok then item.Position = targetPos end
+    end
+    local function advanceTicker()
+        if not uiContext.alive or #recentUpdates <= 1 or tickerTransitioning then return end
+        tickerTransitioning = true
+        local nextIndex = (tickerIndex % #recentUpdates) + 1
+        local barH = (currentLayout and currentLayout.tickerHeight > 0) and currentLayout.tickerHeight or 30
+        local outgoing = tickerActiveSlot
+        local incoming = (tickerActiveSlot == tickerSlotA) and tickerSlotB or tickerSlotA
+        fillTickerSlot(incoming, recentUpdates[nextIndex])
+        incoming.root.Position = UDim2.fromOffset(0, barH)
+        incoming.root.Visible = true
+        outgoing.root.Position = UDim2.fromOffset(0, 0)
+        outgoing.root.Visible = true
+        tickerIndex = nextIndex
+        dailyUpdateCounter.Text = tostring(tickerIndex) .. "/" .. tostring(#recentUpdates)
+        slideTicker(outgoing.root, UDim2.fromOffset(0, -barH), 0.32)
+        slideTicker(incoming.root, UDim2.fromOffset(0, 0), 0.32)
+        tickerActiveSlot = incoming
+        task.spawn(function()
+            task.wait(0.35)
+            if uiContext.alive and tickerActiveSlot == incoming then
+                outgoing.root.Visible = false
+                outgoing.root.Position = UDim2.fromOffset(0, barH)
+            end
+            tickerTransitioning = false
+        end)
+    end
+    jumpToUpdateItem = function(item)
+        if not uiContext.alive or not item or type(item.script) ~= "table" then return end
+        updateModal.Visible = false
+        local targetScript = item.script
+        if type(gameSearchBox.Text) == "string" and gameSearchBox.Text ~= "" then
+            suppressSearchRender = true
+            gameSearchBox.Text = ""
+            suppressSearchRender = false
+        end
+        local allGroups, currentEntry = Runtime.gameGroups(catalog, game.GameId, game.PlaceId, "")
+        local targetGroup = currentEntry
+        if not targetScript.universal and Runtime.rank(targetScript, game.GameId, game.PlaceId) > 1 then
+            for _, grp in ipairs(allGroups) do
+                if not grp.isCurrent and grp.gameId == targetScript.gameId then
+                    targetGroup = grp
+                    break
+                end
+            end
+        end
+        highlightedScriptId = targetScript.id
+        highlightToken += 1
+        local currentHighlight = highlightToken
+        renderGroup(targetGroup, false)
+        -- 滚动到对应脚本所在位置，避免在通用分区或后排看不到高亮卡片
+        local targetCard = nil
+        for _, card in ipairs(cards) do
+            if cardParts[card] and cardParts[card].script.id == targetScript.id then
+                targetCard = card
+                break
+            end
+        end
+        if targetCard and currentLayout then
+            local inUniversal = targetCard.Parent == universalSection.content
+            local row = math.floor((math.max(1, targetCard.LayoutOrder) - 1) / math.max(1, currentLayout.columns))
+            local headerH = inUniversal and 24 or (currentLayout.showCurrentHeader and 24 or 0)
+            local secOffset = inUniversal and (currentLayout.currentHeight + 12) or 0
+            local targetY = secOffset + headerH + row * (currentLayout.cardHeight + currentLayout.gap)
+            local maxScroll = math.max(0, list.CanvasSize.Y.Offset - currentLayout.gridHeight)
+            list.CanvasPosition = Vector2.new(0, math.clamp(targetY, 0, maxScroll))
+        end
+        setStatus("已定位近期更新：" .. item.scriptName)
+        task.spawn(function()
+            task.wait(2.5)
+            if uiContext.alive and highlightToken == currentHighlight then
+                highlightedScriptId = nil
+                refreshView()
+            end
+        end)
+    end
+    refreshRecentUpdates = function()
+        local hasTimestamp = false
+        for _, s in ipairs(catalog) do
+            if type(s) == "table" and type(s.updatedAt) == "string" and s.updatedAt ~= "" then
+                hasTimestamp = true
+                break
+            end
+        end
+        if not hasTimestamp then
+            recentUpdates, todayUpdateCount = {}, 0
+        else
+            local okNow, nowMs = pcall(function() return DateTime.now().UnixTimestampMillis end)
+            recentUpdates, todayUpdateCount = Runtime.recentUpdates(catalog, okNow and nowMs or nil, 10)
+        end
+        for _, rowInfo in ipairs(updateRows) do rowInfo.btn:Destroy() end
+        table.clear(updateRows)
+        if #recentUpdates == 0 then
+            tickerIndex = 1
+            tickerSlotA.root.Visible = false
+            tickerSlotB.root.Visible = false
+            updateModal.Visible = false
+            return
+        end
+        if tickerIndex > #recentUpdates or tickerIndex < 1 then tickerIndex = 1 end
+        tickerActiveSlot = tickerSlotA
+        tickerSlotA.root.Position = UDim2.fromOffset(0, 0)
+        tickerSlotA.root.Visible = true
+        tickerSlotB.root.Visible = false
+        fillTickerSlot(tickerSlotA, recentUpdates[tickerIndex])
+        dailyUpdateCounter.Text = tostring(tickerIndex) .. "/" .. tostring(#recentUpdates)
+        updateModalSub.Text = todayUpdateCount > 0
+            and ("今日新增/更新 " .. tostring(todayUpdateCount) .. " 个 · 展示最近 " .. tostring(#recentUpdates) .. " 条（点击直达）")
+            or ("最近更新的 " .. tostring(#recentUpdates) .. " 个脚本 · 点击直达对应游戏")
+        for idx, item in ipairs(recentUpdates) do
+            local rowBtn = rounded(object("TextButton", {
+                Name = "UpdateRow_" .. tostring(idx), Text = "", AutoButtonColor = false,
+                BackgroundColor3 = colors.surfaceElevated, BorderSizePixel = 0,
+                Active = true, Selectable = true, ZIndex = 53,
+            }, updateListScroll), 8)
+            outline(rowBtn, colors.border)
+            local isNew = item.kind == "new"
+            local rTag = rounded(text(rowBtn, "UpdateRowTag", item.kindLabel, 10, isNew and colors.success or colors.accent), 5)
+            rTag.Font = Enum.Font.GothamBold
+            rTag.BackgroundTransparency = 0
+            rTag.BackgroundColor3 = isNew and colors.successBg or colors.accentBg
+            rTag.TextXAlignment = Enum.TextXAlignment.Center
+            rTag.TextYAlignment = Enum.TextYAlignment.Center
+            rTag.TextWrapped = false
+            rTag.ZIndex = 53
+            local rTitle = text(rowBtn, "UpdateRowTitle", item.scriptName, 12, colors.text)
+            rTitle.Font = Enum.Font.GothamBold
+            rTitle.TextWrapped = false
+            rTitle.ZIndex = 53
+            local rGame = text(rowBtn, "UpdateRowGame", item.gameName, 11, colors.muted)
+            rGame.TextWrapped = false
+            rGame.ZIndex = 53
+            local rTime = text(rowBtn, "UpdateRowTime", item.timeText, 11, colors.muted)
+            rTime.TextXAlignment = Enum.TextXAlignment.Right
+            rTime.TextWrapped = false
+            rTime.ZIndex = 53
+            local rGo = text(rowBtn, "UpdateRowGo", "查看 →", 11, colors.accent)
+            rGo.Font = Enum.Font.GothamMedium
+            rGo.TextXAlignment = Enum.TextXAlignment.Right
+            rGo.TextWrapped = false
+            rGo.ZIndex = 53
+            bindClick(rowBtn, function()
+                jumpToUpdateItem(item)
+            end)
+            table.insert(updateRows, { btn = rowBtn, tag = rTag, title = rTitle, game = rGame, time = rTime, go = rGo, item = item })
+        end
+    end
+
+    bindClick(dailyUpdateViewport, function()
+        if #recentUpdates > 0 then
+            jumpToUpdateItem(recentUpdates[tickerIndex] or recentUpdates[1])
+        end
+    end)
+    bindClick(dailyUpdateAllBtn, function()
+        if #recentUpdates > 0 then
+            refreshRecentUpdates()
+            fit()
+            updateModal.Visible = true
+        end
+    end)
+    bindClick(updateModalClose, function() updateModal.Visible = false end)
+    bindClick(updateModal, function() updateModal.Visible = false end, { ignoreChildClick = true, exclude = { updatePanel } })
+    pcall(function()
+        if dailyUpdateViewport.MouseEnter and type(dailyUpdateViewport.MouseEnter.Connect) == "function" then
+            connect(dailyUpdateViewport.MouseEnter, function() tickerHovering = true end)
+        end
+        if dailyUpdateViewport.MouseLeave and type(dailyUpdateViewport.MouseLeave.Connect) == "function" then
+            connect(dailyUpdateViewport.MouseLeave, function() tickerHovering = false end)
+        end
+    end)
 
     bindClick(tabCurrentBtn, function()
         local _, currentEntry = Runtime.gameGroups(catalog, game.GameId, game.PlaceId, "")
@@ -1428,6 +1792,7 @@ local function buildView(uiContext)
         renderNav()
     end)
     connect(gameSearchBox:GetPropertyChangedSignal("Text"), function()
+        if suppressSearchRender then return end
         gameNavList.CanvasPosition = Vector2.new(0, 0)
         renderNav()
     end)
@@ -1464,6 +1829,19 @@ local function buildView(uiContext)
         end
     end)
     uiContext.onCleanup(function() pcall(task.cancel, remainingTask) end)
+    local nextTickerAt = os.clock() + 3.8
+    local tickerTask = task.spawn(function()
+        while uiContext.alive do
+            if os.clock() >= nextTickerAt then
+                if panel.Visible and not updateModal.Visible and not tickerHovering and #recentUpdates > 1 then
+                    pcall(advanceTicker)
+                end
+                nextTickerAt = os.clock() + 3.8
+            end
+            task.wait(0.2)
+        end
+    end)
+    uiContext.onCleanup(function() pcall(task.cancel, tickerTask) end)
     assert(gui.Parent == guiParent, "界面创建期间已被清理")
     return currentView
 end

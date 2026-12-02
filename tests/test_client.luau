@@ -903,14 +903,15 @@ check("三端紧凑与标准卡片字段和加载区域不重叠",function()
         f.resize(size[1],size[2])
         local cell=f.byName("CurrentCardLayout").CellSize
         local title,scenario,count,action=f.byName("ScriptName"),f.byName("Scenario"),f.byName("LoadCount"),f.byName("CardAction")
-        local vh,vu=f.byName("VoteHelpful"),f.byName("VoteUnhelpful")
+        local vh,vu,divider=f.byName("VoteHelpful"),f.byName("VoteUnhelpful"),f.byName("CardDivider")
         assert(title.Position.Y.Offset+title.Size.Y.Offset<=scenario.Position.Y.Offset)
         assert(scenario.Position.Y.Offset+scenario.Size.Y.Offset<=count.Position.Y.Offset)
-        assert(count.Position.Y.Offset+count.Size.Y.Offset+4<=action.Position.Y.Offset)
-        assert(count.Position.X.Offset+count.Size.X.Offset<=vh.Position.X.Offset,"执行次数与好评按钮不重叠")
-        assert(vh.Position.X.Offset+vh.Size.X.Offset<=vu.Position.X.Offset,"好评与差评按钮不重叠")
+        assert(count.Position.Y.Offset+count.Size.Y.Offset<=vh.Position.Y.Offset,"执行次数独占一行位于评价按钮上方")
+        assert(count.Size.X.Offset>=cell.X.Offset-24,"执行次数独占整行宽度避免三列截断")
+        assert(vh.Position.X.Offset+vh.Size.X.Offset<vu.Position.X.Offset,"好评与差评按钮保留水平间距不重叠")
         assert(vu.Position.X.Offset+vu.Size.X.Offset<=cell.X.Offset-8,"差评按钮不超出卡片右边界")
-        assert(vh.Position.Y.Offset+vh.Size.Y.Offset+4<=action.Position.Y.Offset,"评价按钮与加载按钮不重叠")
+        assert(vh.Position.Y.Offset+vh.Size.Y.Offset+10<=action.Position.Y.Offset,"评价按钮与底部加载按钮之间至少保留 10px 呼吸间距")
+        assert(divider.Position.Y.Offset>vh.Position.Y.Offset+vh.Size.Y.Offset and divider.Position.Y.Offset<action.Position.Y.Offset,"分割线位于评价行与加载按钮之间")
         assert(action.Position.Y.Offset+action.Size.Y.Offset<=cell.Y.Offset-8)
         local actionWidth=action.Size.X.Scale*cell.X.Offset+action.Size.X.Offset
         assert(action.Position.X.Offset>=8 and action.Position.X.Offset+actionWidth<=cell.X.Offset-8)
@@ -1760,6 +1761,56 @@ check("目录拉取失败（含已自动登录）显示错误与手动重试按�
     f2.advanceClock(3.2)
     untilTrue(function() return f2.counter.catalogs == 1 and f2.byName("RetryCatalog").Visible == false end)
     assert(f2.byName("ScriptCard_hall-7") ~= nil)
+end)
+check("每日更新滚动轮播条展示、自动轮播、点击直达与全部更新弹窗",function()
+    -- 1. 旧后端无 updatedAt 字段时，轮播条自动隐藏不占空间
+    local fLegacy = fixture({noKey=true})
+    assert(not fLegacy.byName("DailyUpdateBar").Visible, "无更新时间元数据时自动隐藏每日更新条")
+    -- 2. 有 updatedAt 时显示顶部紧凑轮播条并自动按时间倒序轮播
+    local scripts = {
+        { id="hall-21", gameId="garden", nameZh="全自动收菜", nameEn="AutoFarm", enabled=true, placeIds={99}, universeIds={88},
+          updatedAt="2027-04-08T16:00:00.000Z", publishedAt="2027-04-08T16:00:00.000Z", revision=1,
+          game={ id="garden", nameZh="种植花园", nameEn="Grow a Garden" } },
+        { id="hall-22", gameId="common", nameZh="通用飞行加速", nameEn="Fly", enabled=true, universal=true, placeIds={}, universeIds={},
+          updatedAt="2027-04-08T14:00:00.000Z", publishedAt="2027-04-01T10:00:00.000Z", revision=4 },
+        { id="hall-7", gameId="demo", nameZh="当前游戏老脚本", nameEn="Current", enabled=true, placeIds={2}, universeIds={1},
+          updatedAt="2027-04-05T08:00:00.000Z", publishedAt="2027-04-01T08:00:00.000Z", revision=2,
+          game={ id="demo", nameZh="测试主游", nameEn="Demo Game" } },
+    }
+    local f = fixture({catalog=scripts, noKey=true})
+    local bar = f.byName("DailyUpdateBar")
+    assert(bar.Visible, "有更新时间时应展示每日更新滚动条")
+    assert(f.byName("DailyUpdateCounter").Text == "1/3")
+    assert(f.byName("DailyUpdateSlotA_Tag").Text == "上新")
+    assert(f.byName("DailyUpdateSlotA_Summary").Text:find("种植花园 · 全自动收菜", 1, true))
+    assert(f.byName("DailyUpdateSlotA_Time").Text == "刚刚")
+    assert(f.byName("DailyUpdateBadge").Text:find("+1", 1, true))
+    -- 校验三端分辨率下轮播条位于 Tab 栏下方、详情卡/画廊上方且无重叠
+    for _, size in ipairs({{1040,720},{900,580},{793,311},{627,297},{640,300}}) do
+        f.resize(size[1], size[2])
+        local tab, detail, grid = f.byName("TabCurrentGame"), f.byName("GameDetailCard"), f.byName("ScriptGrid")
+        assert(tab.Position.Y.Offset + tab.Size.Y.Offset < bar.Position.Y.Offset)
+        assert(bar.Position.Y.Offset + bar.Size.Y.Offset < detail.Position.Y.Offset)
+        assert(grid.Size.Y.Offset >= 24 + f.byName("CurrentCardLayout").CellSize.Y.Offset + 4)
+    end
+    -- 自动轮播切到第 2 条（通用脚本更新）
+    f.advanceClock(4.0)
+    untilTrue(function() return f.byName("DailyUpdateCounter").Text == "2/3" end)
+    assert(f.byName("DailyUpdateSlotB_Tag").Text == "更新")
+    assert(f.byName("DailyUpdateSlotB_Summary").Text:find("通用脚本 · 通用飞行加速", 1, true))
+    -- 点击轮播条直接定位并高亮该通用脚本
+    f.byName("DailyUpdateViewport").Activated:Fire()
+    local card22 = f.byName("ScriptCard_hall-22")
+    assert(card22 ~= nil and f.byName("SessionStatus").Text:find("通用飞行加速", 1, true))
+    local highlightedStroke = nil
+    for _, o in ipairs(f.objects) do if not o.destroyed and o.Parent == card22 and o.ClassName == "UIStroke" then highlightedStroke = o end end
+    assert(highlightedStroke and highlightedStroke.Thickness == 2 and highlightedStroke.Color == rb.Color3.fromRGB(240, 100, 75), "跳转后目标卡片应高亮边框")
+    -- 点击“全部 ›”展开最近更新弹窗，点击第 1 条直达其他游戏“种植花园”详情页
+    f.byName("DailyUpdateAllBtn").Activated:Fire()
+    assert(f.byName("UpdateListOverlay").Visible)
+    f.byName("UpdateRow_1").Activated:Fire()
+    assert(not f.byName("UpdateListOverlay").Visible)
+    assert(f.byName("LibraryTitle").Text == "种植花园" and f.byName("ScriptCard_hall-21") ~= nil)
 end)
 print("通过："..passed.." 项界面/监控解耦、原样加载、授权失效断开与竞态回归；Kick 为本地替身")
 

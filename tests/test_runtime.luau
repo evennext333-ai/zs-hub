@@ -66,6 +66,32 @@ assert(Runtime.scenario({shortDescription="不要展示简介"}) == "场景信�
 assert(Runtime.loadCountText(nil) == "已执行 0 次")
 assert(Runtime.loadCountText(15) == "已执行 15 次")
 assert(Runtime.loadCountText(-3) == "已执行 0 次")
+assert(Runtime.loadCountText(12500) == "已执行 1.2万 次" or Runtime.loadCountText(12500) == "已执行 1.3万 次")
+assert(Runtime.parseIsoMillis("2027-04-08T16:05:33.375Z") == 1807200333375)
+assert(Runtime.parseIsoMillis("bad") == nil and Runtime.parseIsoMillis(nil) == nil)
+local nowMs = Runtime.parseIsoMillis("2026-12-02T02:00:00.000Z") -- 北京时间 2026-12-02 10:00
+assert(Runtime.updateTimeText(nowMs - 60000, nowMs) == "刚刚")
+assert(Runtime.updateTimeText(nowMs - 15 * 60000, nowMs) == "15分钟前")
+assert(Runtime.updateTimeText(Runtime.parseIsoMillis("2026-12-02T00:30:00.000Z"), nowMs) == "今日 08:30")
+assert(Runtime.updateTimeText(Runtime.parseIsoMillis("2026-12-01T13:15:00.000Z"), nowMs) == "昨天 21:15")
+assert(Runtime.updateTimeText(Runtime.parseIsoMillis("2026-11-29T04:00:00.000Z"), nowMs) == "3天前")
+assert(Runtime.updateTimeText(Runtime.parseIsoMillis("2026-11-10T04:00:00.000Z"), nowMs) == "11-10")
+local recItems, recToday = Runtime.recentUpdates({
+    { id="s-old", gameId="alpha", nameZh="旧脚本", enabled=true, updatedAt="2026-11-28T05:00:00.000Z", publishedAt="2026-11-20T05:00:00.000Z", revision=4, game={id="alpha", nameZh="游戏A"} },
+    { id="s-new", gameId="beta", nameZh="新上脚本", enabled=true, updatedAt="2026-12-02T01:55:00.000Z", publishedAt="2026-12-02T01:55:00.000Z", revision=1, game={id="beta", nameZh="游戏B"} },
+    { id="s-upd", gameId="common", nameZh="通用更新", enabled=true, universal=true, updatedAt="2026-12-02T00:10:00.000Z", publishedAt="2026-11-01T00:00:00.000Z", revision=5 },
+    { id="s-off", gameId="beta", nameZh="未上架", enabled=false, updatedAt="2026-12-02T01:59:00.000Z", revision=1 },
+    { id="s-notime", gameId="alpha", nameZh="无时间戳", enabled=true },
+}, nowMs, 2)
+assert(recToday == 2 and #recItems == 2)
+assert(recItems[1].script.id == "s-new" and recItems[1].kind == "new" and recItems[1].kindLabel == "上新" and recItems[1].gameName == "游戏B")
+assert(recItems[2].script.id == "s-upd" and recItems[2].kind == "update" and recItems[2].kindLabel == "更新" and recItems[2].gameName == "通用脚本")
+for _,screen in ipairs({{1040,720},{900,580},{793,311},{627,297},{640,300}}) do
+    local withTicker = Runtime.layout(screen[1], screen[2], 3, 2, 21, true, true)
+    assert(withTicker.tickerHeight > 0 and withTicker.detailTop >= withTicker.tickerTop + withTicker.tickerHeight + 6)
+    assert(withTicker.gridHeight >= 24 + withTicker.cardHeight + 4, "带每日更新轮播条时首排脚本卡完整显示")
+    assert(withTicker.galleryHeight >= 2 * withTicker.gameCardHeight + withTicker.gap + 4, "带每日更新轮播条时全部游戏画廊仍至少展示两排")
+end
 assert(Runtime.compactCount(nil) == "0")
 assert(Runtime.compactCount(-5) == "0")
 assert(Runtime.compactCount(42) == "42")

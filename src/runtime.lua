@@ -69,10 +69,10 @@ function Runtime.search(scripts, query, universeId, placeId)
     return result
 end
 
--- 格式化脚本执行次数展示
+-- 格式化脚本执行次数展示（万以上自动紧凑显示，避免窄卡片截断）
 function Runtime.loadCountText(count)
     local n = math.max(0, math.floor(tonumber(count) or 0))
-    return "已执行 " .. tostring(n) .. " 次"
+    return "已执行 " .. Runtime.compactCount(n) .. " 次"
 end
 
 -- 紧凑格式化执行次数，供全部游戏卡片热门趋势展示
@@ -217,19 +217,140 @@ function Runtime.gameGroups(scripts, universeId, placeId, query)
     return list, currentEntry, 1 + #order
 end
 
+-- 解析 ISO-8601 UTC 时间字符串为 Unix 毫秒时间戳（纯 Lua，跨运行环境一致）
+function Runtime.parseIsoMillis(value)
+    if type(value) ~= "string" then return nil end
+    local y, m, d, hh, mm, ss, frac = value:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[T ](%d%d):(%d%d):(%d%d)(%.?%d*)Z$")
+    y, m, d, hh, mm, ss = tonumber(y), tonumber(m), tonumber(d), tonumber(hh), tonumber(mm), tonumber(ss)
+    if not y or not m or not d or m < 1 or m > 12 or d < 1 or d > 31 or hh > 23 or mm > 59 or ss > 60 then
+        return nil
+    end
+    local ms = 0
+    if frac and #frac > 1 then
+        ms = tonumber((frac:sub(2) .. "000"):sub(1, 3)) or 0
+    end
+    local yy = y - (m <= 2 and 1 or 0)
+    local era = math.floor(yy / 400)
+    local yoe = yy - era * 400
+    local mp = m + (m > 2 and -3 or 9)
+    local doy = math.floor((153 * mp + 2) / 5) + d - 1
+    local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+    local days = era * 146097 + doe - 719468
+    return ((days * 86400 + hh * 3600 + mm * 60 + ss) * 1000) + ms
+end
+
+local function beijingParts(unixMillis)
+    local totalMinutes = math.floor(unixMillis / 60000) + 480
+    local minute = totalMinutes % 60
+    local totalHours = math.floor(totalMinutes / 60)
+    local hour = totalHours % 24
+    local dayIndex = math.floor(totalHours / 24)
+    local z = dayIndex + 719468
+    local era = math.floor((z >= 0 and z or z - 146096) / 146097)
+    local doe = z - era * 146097
+    local yoe = math.floor((doe - math.floor(doe / 1460) + math.floor(doe / 36524) - math.floor(doe / 146096)) / 365)
+    local y = yoe + era * 400
+    local doy = doe - (365 * yoe + math.floor(yoe / 4) - math.floor(yoe / 100))
+    local mp = math.floor((5 * doy + 2) / 153)
+    local d = doy - math.floor((153 * mp + 2) / 5) + 1
+    local m = mp + (mp < 10 and 3 or -9)
+    if m <= 2 then y = y + 1 end
+    return y, m, d, hour, minute, dayIndex
+end
+
+-- 将脚本更新时间格式化为友好相对/北京时间文案（供每日更新轮播与弹窗展示）
+function Runtime.updateTimeText(updatedMillis, nowMillis)
+    if type(updatedMillis) ~= "number" or updatedMillis ~= updatedMillis or math.abs(updatedMillis) == math.huge then
+        return "近期"
+    end
+    local _, m, d, hh, mm, updDay = beijingParts(updatedMillis)
+    if type(nowMillis) == "number" and nowMillis == nowMillis and math.abs(nowMillis) ~= math.huge then
+        local diffSec = (nowMillis - updatedMillis) / 1000
+        if diffSec >= -300 and diffSec < 300 then
+            return "刚刚"
+        elseif diffSec >= 300 and diffSec < 3600 then
+            return tostring(math.floor(diffSec / 60)) .. "分钟前"
+        end
+        local _, _, _, _, _, nowDay = beijingParts(nowMillis)
+        local dayDiff = nowDay - updDay
+        if dayDiff == 0 then
+            return string.format("今日 %02d:%02d", hh, mm)
+        elseif dayDiff == 1 then
+            return string.format("昨天 %02d:%02d", hh, mm)
+        elseif dayDiff >= 2 and dayDiff <= 6 then
+            return tostring(dayDiff) .. "天前"
+        end
+    end
+    return string.format("%02d-%02d", m, d)
+end
+
+-- 提取按更新时间倒序排列的最近更新脚本列表及今日更新总数
+function Runtime.recentUpdates(scripts, nowMillis, maxCount)
+    local limit = math.max(1, math.floor(tonumber(maxCount) or 10))
+    local nowDay = nil
+    if type(nowMillis) == "number" and nowMillis == nowMillis and math.abs(nowMillis) ~= math.huge then
+        local _, _, _, _, _, d = beijingParts(nowMillis)
+        nowDay = d
+    end
+    local items = {}
+    local todayCount = 0
+    for _, script in ipairs(scripts or {}) do
+        if type(script) == "table" and script.enabled ~= false then
+            local updMs = Runtime.parseIsoMillis(script.updatedAt)
+            if updMs then
+                local pubMs = Runtime.parseIsoMillis(script.publishedAt)
+                local rev = tonumber(script.revision)
+                local isNew = (rev ~= nil and rev <= 1) or (pubMs ~= nil and math.abs(updMs - pubMs) <= 600000)
+                local _, _, _, _, _, updDay = beijingParts(updMs)
+                local isToday = nowDay ~= nil and updDay == nowDay
+                if isToday then todayCount += 1 end
+                local g = type(script.game) == "table" and script.game or {}
+                local gameName = script.universal and "通用脚本"
+                    or ((type(g.nameZh) == "string" and g.nameZh ~= "" and g.nameZh) or tostring(script.gameId or "其他游戏"))
+                local scriptName = (type(script.nameZh) == "string" and script.nameZh ~= "" and script.nameZh)
+                    or tostring(script.nameEn or script.id or "未命名脚本")
+                table.insert(items, {
+                    script = script,
+                    kind = isNew and "new" or "update",
+                    kindLabel = isNew and "上新" or "更新",
+                    gameName = gameName,
+                    scriptName = scriptName,
+                    updatedMillis = updMs,
+                    timeText = Runtime.updateTimeText(updMs, nowMillis),
+                    isToday = isToday,
+                })
+            end
+        end
+    end
+    table.sort(items, function(a, b)
+        if a.updatedMillis ~= b.updatedMillis then return a.updatedMillis > b.updatedMillis end
+        local al = math.max(0, math.floor(tonumber(a.script.loadCount) or 0))
+        local bl = math.max(0, math.floor(tonumber(b.script.loadCount) or 0))
+        if al ~= bl then return al > bl end
+        return tostring(a.script.id or "") > tostring(b.script.id or "")
+    end)
+    if #items > limit then
+        local trimmed = {}
+        for i = 1, limit do trimmed[i] = items[i] end
+        items = trimmed
+    end
+    return items, todayCount
+end
+
 -- One horizontal workspace on every device; undersized viewports scale it as a unit.
-function Runtime.layout(availableWidth, availableHeight, count, universalCount, gameNavCount, showUniversal)
+function Runtime.layout(availableWidth, availableHeight, count, universalCount, gameNavCount, showUniversal, hasDailyUpdates)
     availableWidth = math.max(1, tonumber(availableWidth) or 600)
     availableHeight = math.max(1, tonumber(availableHeight) or 560)
     local width = math.max(700, math.min(1040, availableWidth))
-    local height = math.max(408, math.min(720, availableHeight, math.floor(width * 0.7)))
+    local height = math.max(444, math.min(720, availableHeight, math.floor(width * 0.7)))
     local scale = math.min(1, availableWidth / width, availableHeight / height)
     count = math.max(0, tonumber(count) or 0)
     universalCount = math.max(0, tonumber(universalCount) or 0)
     gameNavCount = math.max(0, tonumber(gameNavCount) or 0)
     if showUniversal == nil then showUniversal = true end
+    local showTicker = hasDailyUpdates == true
     local compact = width < 900 or height < 580
-    local pad, gap, cardHeight = 20, 12, compact and 136 or 156
+    local pad, gap, cardHeight = 20, 12, compact and 166 or 186
     local left = compact and 220 or 256
     local mainWidth = width - left - pad
     local columns = 3
@@ -245,18 +366,21 @@ function Runtime.layout(availableWidth, availableHeight, count, universalCount, 
     local gridContentHeight = universalHeight > 0 and (currentHeight + 12 + universalHeight) or currentHeight
     local mainTop = compact and 68 or 76
     local navBarHeight = 44
-    local detailTop = mainTop + navBarHeight + 8
-    local detailHeight = compact and 64 or 72
-    local gridTop = detailTop + detailHeight + 8
+    local tickerTop = mainTop + navBarHeight + 6
+    local tickerHeight = showTicker and (compact and 30 or 32) or 0
+    local detailTop = showTicker and (tickerTop + tickerHeight + 6) or (mainTop + navBarHeight + 8)
+    local detailHeight = compact and 60 or 72
+    local gridTop = detailTop + detailHeight + 6
     local footerY = height - 52
     local gameCardHeight = compact and 112 or 124
     local gameRows = math.ceil(gameNavCount / columns)
-    local galleryTop = mainTop + navBarHeight + 8
+    local galleryTop = detailTop
     local galleryHeight = compact and (height - galleryTop - 10) or (footerY - galleryTop - 6)
     local galleryContentHeight = gameRows > 0 and (gameRows * gameCardHeight + (gameRows - 1) * gap + 24) or 56
     return { width = width, height = height, scale = scale, pad = pad, gap = gap,
         cardHeight = cardHeight, compact = compact, left = left, mainWidth = mainWidth,
-        mainTop = mainTop, navBarHeight = navBarHeight, detailTop = detailTop, detailHeight = detailHeight,
+        mainTop = mainTop, navBarHeight = navBarHeight, tickerTop = tickerTop, tickerHeight = tickerHeight,
+        detailTop = detailTop, detailHeight = detailHeight,
         gridTop = gridTop, columns = columns, cellWidth = cellWidth,
         showCurrentHeader = showCurrentHeader, showUniversalSection = universalHeight > 0,
         gridContentHeight = gridContentHeight, currentHeight = currentHeight, universalHeight = universalHeight, footerY = footerY,
