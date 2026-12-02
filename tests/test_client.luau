@@ -1812,6 +1812,43 @@ check("每日更新滚动轮播条展示、自动轮播、点击直达与全部�
     assert(not f.byName("UpdateListOverlay").Visible)
     assert(f.byName("LibraryTitle").Text == "种植花园" and f.byName("ScriptCard_hall-21") ~= nil)
 end)
+check("收起后的悬浮按钮支持鼠标/触控拖动、边界限制与防误触展开",function()
+    local f = fixture({noKey=true})
+    f.resize(940, 500)
+    f.byName("RSZH_Hub").AbsoluteSize = rb.Vector2.new(1000, 600)
+    f.click("收起")
+    local panel, toggle = f.byName("HubWindow"), f.byName("ToggleHub")
+    assert(toggle.Visible and not panel.Visible)
+    assert(toggle.Position.X.Scale == 1 and toggle.Position.X.Offset == -132 and toggle.Position.Y.Offset == 12)
+    -- 1. 鼠标拖动 > 8px：移动悬浮按钮，松手后紧随的 Activated 不误触展开
+    local mouse = {UserInputType=rb.Enum.UserInputType.MouseButton1, Position=rb.Vector3.new(900, 30, 0)}
+    toggle.InputBegan:Fire(mouse)
+    f.inputService.InputChanged:Fire({UserInputType=rb.Enum.UserInputType.MouseMovement, Position=rb.Vector3.new(700, 150, 0)})
+    assert(toggle.Position.X.Offset == -332 and toggle.Position.Y.Offset == 132, "鼠标拖动应按位移更新悬浮窗位置")
+    f.inputService.InputEnded:Fire(mouse)
+    toggle.Activated:Fire()
+    assert(toggle.Visible and not panel.Visible, "拖动刚结束时的释放事件不应误触展开 Hub")
+    -- 2. 拖动超出屏幕边界时强制限制在屏内（保留 8px 边距）
+    local touch = {UserInputType=rb.Enum.UserInputType.Touch, Position=rb.Vector3.new(700, 150, 0)}
+    toggle.InputBegan:Fire(touch)
+    -- 另一根手指不接管拖动
+    f.inputService.InputChanged:Fire({UserInputType=rb.Enum.UserInputType.Touch, Position=rb.Vector3.new(100, 100, 0)})
+    assert(toggle.Position.X.Offset == -332 and toggle.Position.Y.Offset == 132, "多指触控时其他手指不接管悬浮窗拖动")
+    touch.Position = rb.Vector3.new(-5000, -5000, 0); f.inputService.InputChanged:Fire(touch)
+    assert(1000 + toggle.Position.X.Offset == 8 and toggle.Position.Y.Offset == 8, "左上边界限制为 8px")
+    touch.Position = rb.Vector3.new(5000, 5000, 0); f.inputService.InputChanged:Fire(touch)
+    assert(1000 + toggle.Position.X.Offset == 1000 - 116 - 8 and toggle.Position.Y.Offset == 600 - 44 - 8, "右下边界不移出屏幕")
+    f.inputService.InputEnded:Fire(touch)
+    -- 3. 过了防误触窗口后轻点可正常展开，且再次收起时保留位置并随窗口缩放重夹紧
+    f.advanceClock(0.3)
+    toggle.Activated:Fire()
+    assert(panel.Visible and not toggle.Visible, "拖动结束后正常点击应展开 Hub")
+    f.click("收起")
+    assert(toggle.Visible and 1000 + toggle.Position.X.Offset == 876 and toggle.Position.Y.Offset == 548, "再次收起保留上次拖动位置")
+    f.byName("RSZH_Hub").AbsoluteSize = rb.Vector2.new(640, 320)
+    f.byName("HubViewport"):GetPropertyChangedSignal("AbsoluteSize"):Fire()
+    assert(640 + toggle.Position.X.Offset <= 640 - 116 - 8 and toggle.Position.Y.Offset <= 320 - 44 - 8, "屏幕变小时悬浮按钮自动重夹紧不丢失")
+end)
 print("通过："..passed.." 项界面/监控解耦、原样加载、授权失效断开与竞态回归；Kick 为本地替身")
 
 -- 模拟 Kick 不销毁测试 VM；仅在全部检查通过后结束夹具进程，不宣称回收原脚本任务。

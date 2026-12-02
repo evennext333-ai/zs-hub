@@ -1108,6 +1108,8 @@ local function buildView(uiContext)
     end
     local inputService = game:GetService("UserInputService")
     local dragInput, dragStart, dragOrigin, dragOffset, currentLayout = nil, nil, nil, Vector2.new(0, 0), nil
+    local toggleDragInput, toggleDragStart, toggleDragOrigin = nil, nil, nil
+    local toggleOffset, toggleDragged, toggleLastDragEndAt = Vector2.new(0, 0), false, nil
     local function moveWindow(offset)
         local screen = gui.AbsoluteSize
         if not currentLayout or screen.X <= 0 or screen.Y <= 0 then return end
@@ -1116,21 +1118,73 @@ local function buildView(uiContext)
         dragOffset = Vector2.new(math.clamp(offset.X, -limitX, limitX), math.clamp(offset.Y, -limitY, limitY))
         viewport.Position = UDim2.new(0.5, dragOffset.X, 0.5, dragOffset.Y - 20)
     end
+    local function moveToggle(offset)
+        local screen = gui.AbsoluteSize
+        if screen.X <= 0 or screen.Y <= 0 then return end
+        local tw, th = toggle.Size.X.Offset, toggle.Size.Y.Offset
+        local baseX, baseY = screen.X - 132, 12
+        local maxX = math.max(8, screen.X - tw - 8)
+        local maxY = math.max(8, screen.Y - th - 8)
+        local clampedX = math.clamp(baseX + offset.X, 8, maxX)
+        local clampedY = math.clamp(baseY + offset.Y, 8, maxY)
+        toggleOffset = Vector2.new(clampedX - baseX, clampedY - baseY)
+        toggle.Position = UDim2.new(1, -132 + toggleOffset.X, 0, 12 + toggleOffset.Y)
+    end
     connect(dragHandle.InputBegan, function(input)
         if dragInput or (input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch) then return end
         dragInput, dragStart, dragOrigin = input, Vector2.new(input.Position.X, input.Position.Y), dragOffset
     end)
+    connect(toggle.InputBegan, function(input)
+        if not toggle.Visible or toggleDragInput or (input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch) then return end
+        toggleDragInput = input
+        toggleDragStart = Vector2.new(input.Position.X, input.Position.Y)
+        toggleDragOrigin = toggleOffset
+        toggleDragged = false
+    end)
     connect(inputService.InputChanged, function(input)
-        if not panel.Visible then dragInput = nil return end
-        if not dragInput then return end
-        local mouse = dragInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement
-        if not mouse and input ~= dragInput then return end
-        moveWindow(dragOrigin + Vector2.new(input.Position.X, input.Position.Y) - dragStart)
+        if dragInput then
+            if not panel.Visible then
+                dragInput = nil
+            else
+                local mouse = dragInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement
+                if mouse or input == dragInput then
+                    moveWindow(dragOrigin + Vector2.new(input.Position.X, input.Position.Y) - dragStart)
+                end
+            end
+        end
+        if toggleDragInput then
+            if not toggle.Visible then
+                toggleDragInput, toggleDragged = nil, false
+            else
+                local mouse = toggleDragInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement
+                if mouse or input == toggleDragInput then
+                    local delta = Vector2.new(input.Position.X, input.Position.Y) - toggleDragStart
+                    if not toggleDragged and delta.Magnitude > 8 then
+                        toggleDragged = true
+                    end
+                    if toggleDragged then
+                        moveToggle(toggleDragOrigin + delta)
+                    end
+                end
+            end
+        end
     end)
     connect(inputService.InputEnded, function(input)
-        if input == dragInput or (dragInput and dragInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseButton1) then dragInput = nil end
+        if input == dragInput or (dragInput and dragInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseButton1) then
+            dragInput = nil
+        end
+        if input == toggleDragInput or (toggleDragInput and toggleDragInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseButton1) then
+            if toggleDragged then
+                toggleLastDragEndAt = os.clock()
+            end
+            toggleDragInput, toggleDragged = nil, false
+        end
     end)
-    connect(inputService.WindowFocusReleased, function() dragInput = nil inputEpoch += 1 end)
+    connect(inputService.WindowFocusReleased, function()
+        dragInput = nil
+        toggleDragInput, toggleDragged = nil, false
+        inputEpoch += 1
+    end)
     local function syncGalleryCanvas()
         local layout = currentLayout
         if not layout then return end
@@ -1362,10 +1416,22 @@ local function buildView(uiContext)
         place(stopButton, layout.compact and pad or w - pad - 112, layout.footerY, layout.compact and sidebarWidth or 112, 44)
         footerNote.Visible = not layout.compact
         moveWindow(dragOffset)
+        moveToggle(toggleOffset)
     end
     connect(viewport:GetPropertyChangedSignal("AbsoluteSize"), fit)
-    bindClick(collapseButton, function() dragInput = nil panel.Visible = false toggle.Visible = true end)
-    bindClick(toggle, function() panel.Visible = true toggle.Visible = false end)
+    bindClick(collapseButton, function()
+        dragInput = nil
+        toggleDragInput, toggleDragged = nil, false
+        panel.Visible = false
+        toggle.Visible = true
+        moveToggle(toggleOffset)
+    end)
+    bindClick(toggle, function()
+        if toggleDragged or (toggleLastDragEndAt ~= nil and os.clock() - toggleLastDragEndAt < 0.25) then return end
+        toggleDragInput, toggleDragged = nil, false
+        panel.Visible = true
+        toggle.Visible = false
+    end)
 
     local renderGroup, renderNav, refreshRecentUpdates
     local function createCard(script, sec, playableHere)
