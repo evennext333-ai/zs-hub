@@ -23,7 +23,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
-      tag: ${{ steps.version.outputs.tag }}
       source_sha: ${{ steps.version.outputs.source_sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -126,10 +125,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: evennext333-ai/zs-hub
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
           SOURCE_REPOSITORY: ${{ github.repository }}
           SOURCE_SHA: ${{ needs.build.outputs.source_sha }}
         run: |
+          test -n "$RELEASE_TAG"
           cd public
           test "$(find . -maxdepth 1 -type f | wc -l)" -eq 3
           sha256sum -c SHA256SUMS
