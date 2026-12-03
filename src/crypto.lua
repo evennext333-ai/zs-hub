@@ -310,6 +310,7 @@ end
 function Crypto.chacha20(key, nonce, initialCounter, data)
     if type(key) ~= "string" or #key ~= 32 then error("ChaCha20 key must be 32 bytes") end
     if type(nonce) ~= "string" or #nonce ~= 12 then error("ChaCha20 nonce must be 12 bytes") end
+    if type(data) ~= "string" then error("ChaCha20 data must be string") end
     local len = #data
     if len == 0 then return "" end
 
@@ -471,9 +472,11 @@ function Crypto.decryptLoadPayload(encKey, macKey, scriptId, sessionId, envelope
         or envelope.alg ~= Crypto.ALG
         or type(envelope.iv) ~= "string"
         or #envelope.iv ~= 24
+        or not envelope.iv:match("^[0-9a-f]+$")
         or type(envelope.ct) ~= "string"
         or type(envelope.tag) ~= "string"
-        or #envelope.tag ~= 64 then
+        or #envelope.tag ~= 64
+        or not envelope.tag:match("^[0-9a-f]+$") then
         return nil, "INVALID_RESPONSE"
     end
     local expectedTag = Crypto.hmacSha256Hex(

@@ -171,7 +171,17 @@ local function sendRequest(baseUrl, method, path, body, bearer, allowClosed, tim
         code = (response.Success == true and type(rawBody) == "string" and rawBody ~= "") and 200 or 0
     end
     if code == 429 then return nil, "RATE_LIMIT_EXCEEDED", started end
-    if code >= 500 or code == 0 then return nil, "NETWORK_ERROR", started end
+    if code >= 500 or code == 0 then
+        if code >= 500 and type(rawBody) == "string" and rawBody ~= "" then
+            local ok5, decoded5 = pcall(Http.JSONDecode, Http, rawBody)
+            local errCode5 = ok5 and type(decoded5) == "table" and type(decoded5.error) == "table" and decoded5.error.code or nil
+            if errCode5 == "HUB_SCRIPT_SOURCE_UNAVAILABLE" or errCode5 == "HUB_CATALOG_LIMIT"
+                or errCode5 == "HUB_PUBLIC_UNAVAILABLE" or errCode5 == "HUB_KEY_DECRYPT_FAILED" then
+                return nil, errCode5, started
+            end
+        end
+        return nil, "NETWORK_ERROR", started
+    end
     local ok, decoded = pcall(Http.JSONDecode, Http, rawBody)
     if not ok or type(decoded) ~= "table" then return nil, "INVALID_RESPONSE", started end
     if code >= 200 and code < 300 and decoded.success == true then return decoded.data, nil, started end
@@ -212,12 +222,14 @@ end
 
 local function api(method, path, body, bearer, allowClosed)
     local current, started = activeApi, os.clock()
-    local data, err, sent = sendRequest(current, method, path, body, bearer, allowClosed, fallbackApi and 12 or 20)
+    local firstBody = type(body) == "function" and body() or body
+    local data, err, sent = sendRequest(current, method, path, firstBody, bearer, allowClosed, fallbackApi and 12 or 20)
     if (err == "NETWORK_ERROR" or err == "INVALID_RESPONSE") and fallbackApi and (owner.alive or allowClosed) then
         local remaining = 20 - (os.clock() - started)
         if remaining > 0 then
             local alternate = (current == API) and fallbackApi or API
-            local altData, altErr, altSent = sendRequest(alternate, method, path, body, bearer, allowClosed, remaining)
+            local altBody = type(body) == "function" and body() or body
+            local altData, altErr, altSent = sendRequest(alternate, method, path, altBody, bearer, allowClosed, remaining)
             if altData then activeApi = alternate end
             if altErr ~= "NETWORK_ERROR" and altErr ~= "INVALID_RESPONSE" then
                 return altData, altErr, altSent
@@ -251,15 +263,16 @@ local function currentUnixSeconds()
     end
     if type(DateTime) == "table" and type(DateTime.now) == "function" then
         local ok, dt = pcall(DateTime.now)
-        if ok and dt and type(dt.UnixTimestampMillis) == "number" then
+        if ok and dt and type(dt.UnixTimestampMillis) == "number" and dt.UnixTimestampMillis >= 1000 then
             return math.floor(dt.UnixTimestampMillis / 1000)
         end
     end
     if type(os) == "table" and type(os.time) == "function" then
         local ok, now = pcall(os.time)
-        if ok and type(now) == "number" and now > 0 then return math.floor(now) end
+        if ok and type(now) == "number" and now >= 1 then return math.floor(now) end
     end
-    return 0
+    -- 本地时钟不可用时返回 1（而非 0），确保服务端走 HUB_CLOCK_SKEW 自动经 /ping 校时而非 400 参数错误。
+    return 1
 end
 
 local nonceCounter = 0
@@ -322,7 +335,9 @@ login = function(inputKey)
     local data, err, sent = api("POST", "/api/hub/sessions", body, nil, true)
     if err == "NETWORK_ERROR" and owner.alive then
         data, err, sent = api("POST", "/api/hub/sessions", body, nil, true)
-    elseif err == "HUB_CLOCK_SKEW" and owner.alive and syncClockViaPing() then
+    end
+    if err == "HUB_CLOCK_SKEW" and owner.alive and syncClockViaPing() and owner.alive then
+        body.key, body.sig = nil, nil
         body, clientNonce = buildLoginBody()
         data, err, sent = api("POST", "/api/hub/sessions", body, nil, true)
     end
@@ -337,7 +352,7 @@ login = function(inputKey)
         setStatus("校验未完成：" .. errorText(err or "INVALID_RESPONSE"))
         return false
     end
-    if type(data.serverNonce) ~= "string" or #data.serverNonce ~= 32 then
+    if type(data.serverNonce) ~= "string" or #data.serverNonce ~= 32 or not data.serverNonce:match("^[0-9a-f]+$") then
         logout(data.token)
         setStatus("校验未完成：" .. errorText("INVALID_RESPONSE"))
         return false
@@ -378,17 +393,22 @@ run = function(script)
     local activeEncKey, activeMacKey = sessionEncKey, sessionMacKey
     setStatus("正在下载 " .. script.nameZh .. "…")
     local function requestEncryptedLoad()
-        local reqNonce = generateHexNonce()
-        local ts = currentUnixSeconds()
-        local sig = Crypto.signLoad(activeMacKey, script.id, activeSessionId, reqNonce, ts, Crypto.ALG)
-        local resp, reqErr = api("POST", "/api/hub/scripts/" .. script.id .. "/load", {
-            nonce = reqNonce, ts = ts, sig = sig, alg = Crypto.ALG,
-        }, activeToken)
-        return resp, reqErr, reqNonce
+        local lastNonce = nil
+        local function buildLoadBody()
+            local reqNonce = generateHexNonce()
+            local ts = currentUnixSeconds()
+            local sig = Crypto.signLoad(activeMacKey, script.id, activeSessionId, reqNonce, ts, Crypto.ALG)
+            lastNonce = reqNonce
+            return { nonce = reqNonce, ts = ts, sig = sig, alg = Crypto.ALG }
+        end
+        local resp, reqErr = api("POST", "/api/hub/scripts/" .. script.id .. "/load", buildLoadBody, activeToken)
+        return resp, reqErr, lastNonce
     end
     local data, err, reqNonce = requestEncryptedLoad()
     if err == "HUB_CLOCK_SKEW" and owner.alive and token == activeToken and sessionId == activeSessionId and syncClockViaPing() then
-        data, err, reqNonce = requestEncryptedLoad()
+        if owner.alive and token == activeToken and sessionId == activeSessionId and os.clock() < leaseUntil then
+            data, err, reqNonce = requestEncryptedLoad()
+        end
     end
     if not owner.alive or token ~= activeToken then loading = false loadingScriptId = nil return end
     if os.clock() >= leaseUntil then terminate("运行租约已到期") loading = false loadingScriptId = nil return end

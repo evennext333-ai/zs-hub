@@ -116,6 +116,8 @@ local function verifyCryptoImpl(label, impl)
         assert(impl.decryptLoadPayload(encKey, macKey, "hall-7", "sess-1", badIv) == nil)
         assert(impl.decryptLoadPayload(encKey, macKey, "hall-8", "sess-1", env) == nil)
         assert(impl.decryptLoadPayload(encKey, macKey, "hall-7", "sess-2", env) == nil)
+        assert(impl.decryptLoadPayload(encKey, macKey, "hall-7", "sess-1", { alg = env.alg, iv = string.upper(env.iv), ct = env.ct, tag = env.tag }) == nil)
+        assert(impl.decryptLoadPayload(encKey, macKey, "hall-7", "sess-1", { alg = env.alg, iv = env.iv, ct = env.ct, tag = string.upper(env.tag) }) == nil)
     end)
 end
 

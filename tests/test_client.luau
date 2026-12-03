@@ -1947,6 +1947,57 @@ check("Protocol v2 客户端版本过旧返回 426 时展示明确升级提示",
     assert(f.byName("SessionStatus").Text:find("Hub 版本已过期", 1, true) ~= nil)
     assert(#f.counter.kicks == 0 and f.counter.loads == 0)
 end)
+check("Protocol v2 503 脚本源不可用不回退备用线路，登录网络重试后遇时钟偏差可自动校时",function()
+    local edgeUrl = "https://edge.zldelf.cloud"
+    local loadCalls = 0
+    local f = fixture({
+        fallbackApi = edgeUrl,
+        transport = function(args)
+            if args.Url:find("/load", 1, true) then
+                loadCalls += 1
+                return { StatusCode = 503, Body = serde.encode("json", { success = false, error = { code = "HUB_SCRIPT_SOURCE_UNAVAILABLE" } }) }
+            end
+        end,
+    })
+    f.play()
+    untilTrue(function() return f.byName("SessionStatus").Text:find("脚本源暂时不可用", 1, true) ~= nil end)
+    assert(loadCalls == 1 and #f.counter.sources == 0 and #f.counter.kicks == 0, "结构化 503 应直接提示用户而不向备用线路重放同一 nonce")
+
+    local f2 = fixture({
+        loginNetworkOnce = true,
+        omitCatalogServerTime = true,
+        enforceClockSkew = true,
+        serverTimeOffset = 1000,
+    })
+    untilTrue(function() return f2.byName("SessionStatus").Text:find("授权有效", 1, true) ~= nil end)
+    assert(f2.counter.logins == 3 and f2.counter.pings == 1, "首次网络失败重试遇 HUB_CLOCK_SKEW 后应自动经 /ping 校时再登录成功")
+
+    -- 模拟主线响应丢包但服务端已消费首个 nonce，切到备用线重试应重新生成 nonce 并一次成功（不触发 409 HUB_REQUEST_REPLAY）
+    local seenLoadNonces = {}
+    local loadNonces = {}
+    local droppedPrimaryLoad = false
+    local f3 = fixture({
+        fallbackApi = edgeUrl,
+        transport = function(args)
+            if args.Url:find("/load", 1, true) then
+                local body = serde.decode("json", args.Body)
+                table.insert(loadNonces, body.nonce)
+                if seenLoadNonces[body.nonce] then
+                    return { StatusCode = 409, Body = serde.encode("json", { success = false, error = { code = "HUB_REQUEST_REPLAY" } }) }
+                end
+                seenLoadNonces[body.nonce] = true
+                if not droppedPrimaryLoad and args.Url:find(edgeUrl, 1, true) ~= 1 then
+                    droppedPrimaryLoad = true
+                    return { StatusCode = 0, Body = "" }
+                end
+            end
+        end,
+    })
+    f3.play()
+    untilTrue(function() return f3.counter.starts == 1 end)
+    assert(#loadNonces == 2 and loadNonces[1] ~= loadNonces[2], "换线重试 /load 必须生成全新 nonce 与签名")
+    assert(f3.counter.loads == 1 and #f3.counter.kicks == 0)
+end)
 print("通过："..passed.." 项界面/监控解耦、原样加载、授权失效断开与竞态回归；Kick 为本地替身")
 
 -- 模拟 Kick 不销毁测试 VM；仅在全部检查通过后结束夹具进程，不宣称回收原脚本任务。
