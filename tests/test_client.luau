@@ -2053,37 +2053,37 @@ check("心跳阻塞超过12秒仍可接纳晚到200续租且严格限制最大�
     assert(f.owner.alive and #f.counter.kicks == 0, "超过12秒才返回的200心跳应成功续租")
 end)
 check("心跳连续失败按 3s->6s->12s->20s 指数退避，恢复后重置为正常周期",function()
-    local f = fixture({ networkHeartbeat = true, lease = 300 })
-    untilTrue(function() return f.counter.heartbeats == 1 end)
-    task.wait(0.1)
-    -- 第 1 次失败后退避 3s
-    f.advanceClock(2.5); task.wait(0.25)
-    assert(f.counter.heartbeats == 1, "首次失败 2.5s 内不应提前重试")
-    f.advanceClock(1.0)
+    local f = fixture({ fallbackApi = "https://edge.zldelf.cloud", networkHeartbeat = true, lease = 300 })
     untilTrue(function() return f.counter.heartbeats == 2 end)
     task.wait(0.1)
-    -- 第 2 次失败后退避 6s
-    f.advanceClock(5.0); task.wait(0.25)
-    assert(f.counter.heartbeats == 2, "二次失败应退避 6s 而非固定 3s")
-    f.advanceClock(1.5)
-    untilTrue(function() return f.counter.heartbeats == 3 end)
-    task.wait(0.1)
-    -- 第 3 次失败后退避 12s
-    f.advanceClock(10.5); task.wait(0.25)
-    assert(f.counter.heartbeats == 3, "三次失败应退避 12s")
-    f.advanceClock(2.0)
+    -- 第 1 轮双路均失败后退避 3s
+    f.advanceClock(2.5); task.wait(0.25)
+    assert(f.counter.heartbeats == 2, "首次失败 2.5s 内不应提前重试")
+    f.advanceClock(1.0)
     untilTrue(function() return f.counter.heartbeats == 4 end)
     task.wait(0.1)
-    -- 第 4 次失败后退避 20s，随后网络恢复
+    -- 第 2 轮失败后退避 6s
+    f.advanceClock(5.0); task.wait(0.25)
+    assert(f.counter.heartbeats == 4, "二次失败应退避 6s 而非固定 3s")
+    f.advanceClock(1.5)
+    untilTrue(function() return f.counter.heartbeats == 6 end)
+    task.wait(0.1)
+    -- 第 3 轮失败后退避 12s
+    f.advanceClock(10.5); task.wait(0.25)
+    assert(f.counter.heartbeats == 6, "三次失败应退避 12s")
+    f.advanceClock(2.0)
+    untilTrue(function() return f.counter.heartbeats == 8 end)
+    task.wait(0.1)
+    -- 第 4 轮失败后退避 20s，随后网络恢复
     f.server.networkHeartbeat = false
     f.advanceClock(18.0); task.wait(0.25)
-    assert(f.counter.heartbeats == 4, "四次失败应退避 20s")
+    assert(f.counter.heartbeats == 8, "四次失败应退避 20s")
     f.advanceClock(2.5)
-    untilTrue(function() return f.counter.heartbeats == 5 end)
+    untilTrue(function() return f.counter.heartbeats == 9 end)
     task.wait(0.1)
     -- 成功后重置回 28-32s 周期：20s 内不再额外发心跳
     f.advanceClock(20.0); task.wait(0.25)
-    assert(f.counter.heartbeats == 5 and f.owner.alive and #f.counter.kicks == 0)
+    assert(f.counter.heartbeats == 9 and f.owner.alive and #f.counter.kicks == 0)
 end)
 check("晚到旧主线200不回滚已切换的备线，晚到401顶号仍立即断开",function()
     local edgeUrl = "https://edge.zldelf.cloud"
@@ -2157,10 +2157,11 @@ end)
 check("心跳请求永久挂死达 45 秒硬超时后释放并发槽并恢复续租",function()
     local calls = 0
     local f = fixture({
+        fallbackApi = "https://edge.zldelf.cloud",
         transport = function(args)
             if args.Url:find("/heartbeat", 1, true) then
                 calls += 1
-                if calls == 2 then
+                if calls == 2 or calls == 3 then
                     task.wait(120)
                 end
             end
@@ -2170,13 +2171,16 @@ check("心跳请求永久挂死达 45 秒硬超时后释放并发槽并恢复续
     task.wait(0.1)
     f.advanceClock(33)
     untilTrue(function() return calls == 2 end)
-    -- 挂死 25 秒期间（< 45s 硬超时），单路最多 1 条在途，不堆新请求
-    f.advanceClock(25); task.wait(0.25)
-    assert(calls == 2, "单路在途未达硬超时前不应并发堆叠")
-    -- 超过 45 秒硬超时后释放并发槽，自动发出第 3 条心跳并成功续租
-    f.advanceClock(22)
+    -- 主线挂死超过 12s，探测备用线，两路并发槽占满
+    f.advanceClock(13)
     untilTrue(function() return calls == 3 end)
-    task.wait(0.05)
+    -- 挂死未满 45s 硬超时前（主线 33s、备线 20s），不得再叠加第 4 条请求
+    f.advanceClock(20); task.wait(0.25)
+    assert(calls == 3, "双路在途未达硬超时前不应并发堆叠")
+    -- 主线超过 45 秒硬超时后释放并发槽，自动发出第 4 条心跳并成功续租
+    f.advanceClock(15)
+    untilTrue(function() return calls == 4 end)
+    task.wait(0.1)
     assert(f.owner.alive and #f.counter.kicks == 0)
 end)
 print("通过："..passed.." 项界面/监控解耦、原样加载、授权失效断开与竞态回归；Kick 为本地替身")
