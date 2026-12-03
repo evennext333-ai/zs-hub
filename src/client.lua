@@ -2108,7 +2108,8 @@ task.spawn(function()
     local nextHeartbeat = 0
     local heartbeatFailures = 0
     local inFlightHeartbeats = 0
-    local lastRenewedSent = -math.huge
+    local inFlightByApi = {}
+    local lastRenewedSequence = 0
 
     local function scheduleSuccess()
         heartbeatFailures = 0
@@ -2120,7 +2121,7 @@ task.spawn(function()
         local idx = math.max(1, math.min(heartbeatFailures, #RETRY_DELAYS))
         local delay = RETRY_DELAYS[idx] or RETRY_DELAYS[#RETRY_DELAYS]
         local remaining = leaseUntil - os.clock()
-        if remaining > 6 then
+        if remaining > 0 then
             delay = math.min(delay, math.max(3, remaining * 0.3))
         end
         return delay
@@ -2140,8 +2141,8 @@ task.spawn(function()
                 if deadline > leaseUntil then
                     leaseUntil = deadline
                 end
-                if sent >= lastRenewedSent then
-                    lastRenewedSent = sent
+                if sequence > lastRenewedSequence then
+                    lastRenewedSequence = sequence
                     activeApi = baseUrl
                     if data.kind then
                         entitlement = { kind = data.kind, gameId = data.gameId, expiresAt = data.entitlementExpiresAt }
@@ -2161,7 +2162,9 @@ task.spawn(function()
         requestSequence += 1
         local sequence = requestSequence
         inFlightHeartbeats += 1
+        inFlightByApi[baseUrl] = (inFlightByApi[baseUrl] or 0) + 1
         local attempt = {
+            settled = false,
             done = false,
             renewed = false,
             late = false,
@@ -2173,6 +2176,7 @@ task.spawn(function()
             if not attempt.released then
                 attempt.released = true
                 inFlightHeartbeats = math.max(0, inFlightHeartbeats - 1)
+                inFlightByApi[baseUrl] = math.max(0, (inFlightByApi[baseUrl] or 1) - 1)
             end
         end
         attempt.thread = task.spawn(function()
@@ -2187,12 +2191,13 @@ task.spawn(function()
                 Body = Http:JSONEncode({ sequence = sequence }),
             }
             local ok, result = pcall(requestFn, args)
+            attempt.settled = true
             local response = (ok and type(result) == "table") and result or nil
             local data, err, sent = parseResponse(response, attempt.started)
             attempt.err = err
-            attempt.done = true
-            releaseSlot()
             attempt.renewed = applyHeartbeat(activeToken, activeId, sequence, baseUrl, data, err, sent)
+            releaseSlot()
+            attempt.done = true
             if not attempt.renewed and attempt.late and heartbeatFailures > 0
                 and owner.alive and token == activeToken and sessionId == activeId then
                 local target = os.clock() + nextRetryDelay()
@@ -2200,15 +2205,16 @@ task.spawn(function()
             end
         end)
         task.spawn(function()
-            while not attempt.done and owner.alive and token == activeToken and sessionId == activeId
+            while not attempt.settled and owner.alive and token == activeToken and sessionId == activeId
                 and os.clock() - attempt.started < HARD_TIMEOUT do
                 task.wait(0.2)
             end
-            if not attempt.done then
+            if not attempt.settled then
+                attempt.settled = true
                 pcall(task.cancel, attempt.thread)
                 attempt.err = "NETWORK_ERROR"
-                attempt.done = true
                 releaseSlot()
+                attempt.done = true
             end
         end)
         return attempt
@@ -2218,37 +2224,46 @@ task.spawn(function()
         if token and os.clock() >= nextHeartbeat and inFlightHeartbeats < MAX_INFLIGHT then
             local activeToken, activeId = token, sessionId
             local current = activeApi
-            local primary = launchHeartbeat(current, activeToken, activeId)
-            local primaryWait = fallbackApi and FAILOVER_DELAY or 20
-            local waitStart = os.clock()
-            while not primary.done and owner.alive and token == activeToken and sessionId == activeId
-                and os.clock() - waitStart < primaryWait do
-                task.wait(0.05)
+            if (inFlightByApi[current] or 0) > 0 and fallbackApi then
+                local candidate = (current == API) and fallbackApi or API
+                if (inFlightByApi[candidate] or 0) == 0 then
+                    current = candidate
+                end
             end
-            local renewed = primary.renewed
-            local alt = nil
-            local shouldFailover = not renewed
-                and fallbackApi ~= nil
-                and owner.alive and token == activeToken and sessionId == activeId
-                and inFlightHeartbeats < MAX_INFLIGHT
-                and (not primary.done or primary.err == "NETWORK_ERROR" or primary.err == "INVALID_RESPONSE")
-            if shouldFailover then
-                local alternate = (current == API) and fallbackApi or API
-                alt = launchHeartbeat(alternate, activeToken, activeId)
-                local altWait = math.max(8, 20 - (os.clock() - waitStart))
-                local altStart = os.clock()
-                while not alt.done and not primary.renewed and owner.alive and token == activeToken and sessionId == activeId
-                    and os.clock() - altStart < altWait do
+            if (inFlightByApi[current] or 0) == 0 then
+                local primary = launchHeartbeat(current, activeToken, activeId)
+                local primaryWait = fallbackApi and FAILOVER_DELAY or 20
+                local waitStart = os.clock()
+                while not primary.done and owner.alive and token == activeToken and sessionId == activeId
+                    and os.clock() - waitStart < primaryWait do
                     task.wait(0.05)
                 end
-                renewed = primary.renewed or alt.renewed
-            end
-            if owner.alive and token == activeToken and sessionId == activeId and not renewed then
-                if not primary.done then primary.late = true end
-                if alt and not alt.done then alt.late = true end
-                -- 网络及异常响应不续租，沿原截止时间指数退避重试，且不超过最大在途并发数。
-                heartbeatFailures += 1
-                nextHeartbeat = os.clock() + nextRetryDelay()
+                local renewed = primary.renewed
+                local alt = nil
+                local alternate = fallbackApi and ((current == API) and fallbackApi or API) or nil
+                local shouldFailover = not renewed
+                    and alternate ~= nil
+                    and owner.alive and token == activeToken and sessionId == activeId
+                    and inFlightHeartbeats < MAX_INFLIGHT
+                    and (inFlightByApi[alternate] or 0) == 0
+                    and (not primary.done or primary.err == "NETWORK_ERROR" or primary.err == "INVALID_RESPONSE")
+                if shouldFailover then
+                    alt = launchHeartbeat(alternate, activeToken, activeId)
+                    local altWait = math.max(8, 20 - (os.clock() - waitStart))
+                    local altStart = os.clock()
+                    while not alt.done and not primary.renewed and owner.alive and token == activeToken and sessionId == activeId
+                        and os.clock() - altStart < altWait do
+                        task.wait(0.05)
+                    end
+                    renewed = primary.renewed or alt.renewed
+                end
+                if owner.alive and token == activeToken and sessionId == activeId and not renewed then
+                    if not primary.done then primary.late = true end
+                    if alt and not alt.done then alt.late = true end
+                    -- 网络及异常响应不续租，沿原截止时间指数退避重试，且每条线路最多保留 1 条在途请求。
+                    heartbeatFailures += 1
+                    nextHeartbeat = os.clock() + nextRetryDelay()
+                end
             end
         end
         task.wait(0.2)

@@ -2183,6 +2183,64 @@ check("心跳请求永久挂死达 45 秒硬超时后释放并发槽并恢复续
     task.wait(0.1)
     assert(f.owner.alive and #f.counter.kicks == 0)
 end)
+check("主线挂起且备线瞬断时，下一轮直接探测空闲备线而非重复占满挂死主线",function()
+    local edgeUrl = "https://edge.zldelf.cloud"
+    local hbUrls = {}
+    local edgeDown = true
+    local f = fixture({
+        fallbackApi = edgeUrl,
+        transport = function(args)
+            if args.Url:find("/heartbeat", 1, true) then
+                table.insert(hbUrls, args.Url)
+                local idx = #hbUrls
+                if idx == 1 then return nil end
+                if args.Url:find(edgeUrl, 1, true) == 1 then
+                    if edgeDown then return { StatusCode = 503, Body = "" } end
+                    return nil
+                else
+                    task.wait(120)
+                end
+            end
+        end,
+    })
+    untilTrue(function() return #hbUrls == 1 end)
+    task.wait(0.1)
+    f.advanceClock(33)
+    untilTrue(function() return #hbUrls == 2 end)
+    -- 主线挂起 12s 后探测备线，备线快速 503 释放槽位，此时主线仍在途
+    f.advanceClock(13)
+    untilTrue(function() return #hbUrls == 3 end)
+    task.wait(0.1)
+    assert(hbUrls[3]:find(edgeUrl, 1, true) == 1)
+    -- 备线恢复后，3s 退避到期应直接探测空闲备线而非继续往已挂死主线塞第 2 条请求
+    edgeDown = false
+    f.advanceClock(3.5)
+    untilTrue(function() return #hbUrls == 4 end)
+    task.wait(0.1)
+    assert(hbUrls[4]:find(edgeUrl, 1, true) == 1, "主线仍在途时下一轮应直接探测空闲备线")
+    assert(f.owner.alive and #f.counter.kicks == 0)
+end)
+check("连续多次失败进入最后6秒临期仍收紧至3秒抢救续租",function()
+    local f = fixture({ fallbackApi = "https://edge.zldelf.cloud", networkHeartbeat = true, lease = 25 })
+    -- 第 1 轮失败 (t=0, remaining=25, delay=3)
+    untilTrue(function() return f.counter.heartbeats == 2 end); task.wait(0.1)
+    f.advanceClock(3.5)
+    -- 第 2 轮失败 (t=3.5, remaining=21.5, delay=6)
+    untilTrue(function() return f.counter.heartbeats == 4 end); task.wait(0.1)
+    f.advanceClock(6.5)
+    -- 第 3 轮失败 (t=10, remaining=15, delay=min(12, 4.5)=4.5)
+    untilTrue(function() return f.counter.heartbeats == 6 end); task.wait(0.1)
+    f.advanceClock(5.0)
+    -- 第 4 轮失败 (t=15, remaining=10, delay=min(20, 3)=3)
+    untilTrue(function() return f.counter.heartbeats == 8 end); task.wait(0.1)
+    f.advanceClock(4.5)
+    -- 第 5 轮失败进入最后 5.5 秒（<= 6s），旧逻辑会跳过 clamp 睡 20s 导致被踢；修复后收紧至 3s
+    untilTrue(function() return f.counter.heartbeats == 10 end); task.wait(0.1)
+    f.server.networkHeartbeat = false
+    f.advanceClock(3.5)
+    untilTrue(function() return f.counter.heartbeats == 11 end); task.wait(0.1)
+    assert(f.owner.alive and #f.counter.kicks == 0, "租约剩余<=6秒时应仍按3秒抢救续租成功")
+end)
 print("通过："..passed.." 项界面/监控解耦、原样加载、授权失效断开与竞态回归；Kick 为本地替身")
 
 -- 模拟 Kick 不销毁测试 VM；仅在全部检查通过后结束夹具进程，不宣称回收原脚本任务。
