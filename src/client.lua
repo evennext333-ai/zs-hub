@@ -145,24 +145,7 @@ local function openPurchaseUrl(targetGameId)
     return opened, copied, targetUrl
 end
 
-local function sendRequest(baseUrl, method, path, body, bearer, allowClosed, timeoutSeconds)
-    local finished, response = false, nil
-    local started = os.clock()
-    local thread = task.spawn(function()
-        local headers = { ["Accept-Encoding"] = "identity" }
-        if body then headers["Content-Type"] = "application/json" end
-        if bearer then headers.Authorization = "Bearer " .. bearer end
-        local args = { Url = baseUrl .. path, Method = method, Headers = headers }
-        if body then args.Body = Http:JSONEncode(body) end
-        local ok, result = pcall(requestFn, args)
-        if ok and type(result) == "table" then response = result end
-        finished = true
-    end)
-    while not finished and (owner.alive or allowClosed) and os.clock() - started < timeoutSeconds do task.wait(0.05) end
-    if not finished then
-        pcall(task.cancel, thread)
-        return nil, "NETWORK_ERROR", started
-    end
+local function parseResponse(response, started)
     if not response then return nil, "NETWORK_ERROR", started end
     local rawCode = response.StatusCode or response.Status or response.status_code
     local code = tonumber(rawCode)
@@ -186,6 +169,27 @@ local function sendRequest(baseUrl, method, path, body, bearer, allowClosed, tim
     if not ok or type(decoded) ~= "table" then return nil, "INVALID_RESPONSE", started end
     if code >= 200 and code < 300 and decoded.success == true then return decoded.data, nil, started end
     return nil, type(decoded.error) == "table" and decoded.error.code or "REQUEST_FAILED", started
+end
+
+local function sendRequest(baseUrl, method, path, body, bearer, allowClosed, timeoutSeconds)
+    local finished, response = false, nil
+    local started = os.clock()
+    local thread = task.spawn(function()
+        local headers = { ["Accept-Encoding"] = "identity" }
+        if body then headers["Content-Type"] = "application/json" end
+        if bearer then headers.Authorization = "Bearer " .. bearer end
+        local args = { Url = baseUrl .. path, Method = method, Headers = headers }
+        if body then args.Body = Http:JSONEncode(body) end
+        local ok, result = pcall(requestFn, args)
+        if ok and type(result) == "table" then response = result end
+        finished = true
+    end)
+    while not finished and (owner.alive or allowClosed) and os.clock() - started < timeoutSeconds do task.wait(0.05) end
+    if not finished then
+        pcall(task.cancel, thread)
+        return nil, "NETWORK_ERROR", started
+    end
+    return parseResponse(response, started)
 end
 
 local function tryHttpGetCatalog(timeoutSeconds)
@@ -2091,34 +2095,161 @@ task.spawn(function()
         task.wait(0.2)
     end
 end)
+-- 心跳调度：避免 12s 超时即取消已发出的原生请求（Delta Android 无法靠 task.cancel 中止底层 HTTP），
+-- 限制在途并发数、接纳晚到 200 续租并在连续失败时指数退避，防止弱网/外链脚本阻塞期间队列雪崩。
 task.spawn(function()
+    local INTERVAL_MIN = 28
+    local INTERVAL_SPAN = 4
+    local FAILOVER_DELAY = 12
+    local HARD_TIMEOUT = 45
+    local MAX_INFLIGHT = fallbackApi and 2 or 1
+    local RETRY_DELAYS = { 3, 6, 12, 20 }
+
     local nextHeartbeat = 0
-    while owner.alive do
-        if token and os.clock() >= nextHeartbeat then
-            local activeToken, activeId = token, sessionId
-            requestSequence += 1
-            local sequence = requestSequence
-            local data, err, sent = api("POST", "/api/hub/sessions/heartbeat", { sequence = sequence }, activeToken)
-            local renewed = false
-            if owner.alive and token == activeToken and sessionId == activeId then
-                if os.clock() >= leaseUntil then
-                    terminate("运行租约已到期")
-                elseif data and data.sessionId == activeId and data.sequence == sequence then
-                    local ok, deadline = pcall(Runtime.deadline, sent, data.remainingLeaseSeconds)
-                    if ok and os.clock() < deadline then
-                        leaseUntil = deadline
-                        if data.kind then
-                            entitlement = { kind = data.kind, gameId = data.gameId, expiresAt = data.entitlementExpiresAt }
-                            refreshView()
-                        end
-                        renewed = true
-                    end
-                elseif authorizationErrors[err] then
-                    terminate("授权已失效：" .. errorText(err))
+    local heartbeatFailures = 0
+    local inFlightHeartbeats = 0
+    local lastRenewedSent = -math.huge
+
+    local function scheduleSuccess()
+        heartbeatFailures = 0
+        local target = os.clock() + INTERVAL_MIN + math.random() * INTERVAL_SPAN
+        if target > nextHeartbeat then nextHeartbeat = target end
+    end
+
+    local function nextRetryDelay()
+        local idx = math.max(1, math.min(heartbeatFailures, #RETRY_DELAYS))
+        local delay = RETRY_DELAYS[idx] or RETRY_DELAYS[#RETRY_DELAYS]
+        local remaining = leaseUntil - os.clock()
+        if remaining > 6 then
+            delay = math.min(delay, math.max(3, remaining * 0.3))
+        end
+        return delay
+    end
+
+    local function applyHeartbeat(activeToken, activeId, sequence, baseUrl, data, err, sent)
+        if not owner.alive or token ~= activeToken or sessionId ~= activeId then
+            return false
+        end
+        if os.clock() >= leaseUntil then
+            terminate("运行租约已到期")
+            return false
+        end
+        if data and data.sessionId == activeId and data.sequence == sequence then
+            local ok, deadline = pcall(Runtime.deadline, sent, data.remainingLeaseSeconds)
+            if ok and os.clock() < deadline then
+                if deadline > leaseUntil then
+                    leaseUntil = deadline
                 end
+                if sent >= lastRenewedSent then
+                    lastRenewedSent = sent
+                    activeApi = baseUrl
+                    if data.kind then
+                        entitlement = { kind = data.kind, gameId = data.gameId, expiresAt = data.entitlementExpiresAt }
+                        refreshView()
+                    end
+                    scheduleSuccess()
+                end
+                return true
             end
-            -- 网络及异常响应不续租，沿原截止时间短间隔重试。
-            nextHeartbeat = os.clock() + (renewed and 28 + math.random() * 4 or 3)
+        elseif authorizationErrors[err] then
+            terminate("授权已失效：" .. errorText(err))
+        end
+        return false
+    end
+
+    local function launchHeartbeat(baseUrl, activeToken, activeId)
+        requestSequence += 1
+        local sequence = requestSequence
+        inFlightHeartbeats += 1
+        local attempt = {
+            done = false,
+            renewed = false,
+            late = false,
+            err = nil,
+            started = os.clock(),
+            released = false,
+        }
+        local function releaseSlot()
+            if not attempt.released then
+                attempt.released = true
+                inFlightHeartbeats = math.max(0, inFlightHeartbeats - 1)
+            end
+        end
+        attempt.thread = task.spawn(function()
+            local args = {
+                Url = baseUrl .. "/api/hub/sessions/heartbeat",
+                Method = "POST",
+                Headers = {
+                    ["Accept-Encoding"] = "identity",
+                    ["Content-Type"] = "application/json",
+                    Authorization = "Bearer " .. activeToken,
+                },
+                Body = Http:JSONEncode({ sequence = sequence }),
+            }
+            local ok, result = pcall(requestFn, args)
+            local response = (ok and type(result) == "table") and result or nil
+            local data, err, sent = parseResponse(response, attempt.started)
+            attempt.err = err
+            attempt.done = true
+            releaseSlot()
+            attempt.renewed = applyHeartbeat(activeToken, activeId, sequence, baseUrl, data, err, sent)
+            if not attempt.renewed and attempt.late and heartbeatFailures > 0
+                and owner.alive and token == activeToken and sessionId == activeId then
+                local target = os.clock() + nextRetryDelay()
+                if target > nextHeartbeat then nextHeartbeat = target end
+            end
+        end)
+        task.spawn(function()
+            while not attempt.done and owner.alive and token == activeToken and sessionId == activeId
+                and os.clock() - attempt.started < HARD_TIMEOUT do
+                task.wait(0.2)
+            end
+            if not attempt.done then
+                pcall(task.cancel, attempt.thread)
+                attempt.err = "NETWORK_ERROR"
+                attempt.done = true
+                releaseSlot()
+            end
+        end)
+        return attempt
+    end
+
+    while owner.alive do
+        if token and os.clock() >= nextHeartbeat and inFlightHeartbeats < MAX_INFLIGHT then
+            local activeToken, activeId = token, sessionId
+            local current = activeApi
+            local primary = launchHeartbeat(current, activeToken, activeId)
+            local primaryWait = fallbackApi and FAILOVER_DELAY or 20
+            local waitStart = os.clock()
+            while not primary.done and owner.alive and token == activeToken and sessionId == activeId
+                and os.clock() - waitStart < primaryWait do
+                task.wait(0.05)
+            end
+            local renewed = primary.renewed
+            local alt = nil
+            local shouldFailover = not renewed
+                and fallbackApi ~= nil
+                and owner.alive and token == activeToken and sessionId == activeId
+                and inFlightHeartbeats < MAX_INFLIGHT
+                and (not primary.done or primary.err == "NETWORK_ERROR" or primary.err == "INVALID_RESPONSE")
+            if shouldFailover then
+                local alternate = (current == API) and fallbackApi or API
+                alt = launchHeartbeat(alternate, activeToken, activeId)
+                local altWait = math.max(8, 20 - (os.clock() - waitStart))
+                local altStart = os.clock()
+                while not alt.done and not primary.renewed and owner.alive and token == activeToken and sessionId == activeId
+                    and os.clock() - altStart < altWait do
+                    task.wait(0.05)
+                end
+                renewed = primary.renewed or alt.renewed
+            end
+            if owner.alive and token == activeToken and sessionId == activeId and not renewed then
+                if not primary.done then primary.late = true end
+                if alt and not alt.done then alt.late = true end
+                -- 网络及异常响应不续租，沿原截止时间指数退避重试，且不超过最大在途并发数。
+                heartbeatFailures += 1
+                nextHeartbeat = os.clock() + nextRetryDelay()
+            end
         end
         task.wait(0.2)
     end

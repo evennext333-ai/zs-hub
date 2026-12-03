@@ -1998,6 +1998,187 @@ check("Protocol v2 503 脚本源不可用不回退备用线路，登录网络重
     assert(#loadNonces == 2 and loadNonces[1] ~= loadNonces[2], "换线重试 /load 必须生成全新 nonce 与签名")
     assert(f3.counter.loads == 1 and #f3.counter.kicks == 0)
 end)
+check("心跳阻塞超过12秒仍可接纳晚到200续租且严格限制最大并发在途数",function()
+    local edgeUrl = "https://edge.zldelf.cloud"
+    local hbCalls, inFlight, maxInFlight = 0, 0, 0
+    local releasePrimary, releaseAlt = false, false
+    local f = fixture({
+        fallbackApi = edgeUrl,
+        transport = function(args)
+            if args.Url:find("/heartbeat", 1, true) then
+                hbCalls += 1
+                local body = serde.decode("json", args.Body)
+                if hbCalls == 1 then
+                    return nil
+                end
+                inFlight += 1
+                if inFlight > maxInFlight then maxInFlight = inFlight end
+                if args.Url:find(edgeUrl, 1, true) == 1 then
+                    while not releaseAlt do task.wait(0.01) end
+                else
+                    while not releasePrimary do task.wait(0.01) end
+                end
+                inFlight -= 1
+                return {
+                    StatusCode = 200,
+                    Body = serde.encode("json", {
+                        success = true,
+                        data = { sessionId = "fixture", sequence = body.sequence, remainingLeaseSeconds = 300, kind = "GAME", gameId = "demo" },
+                    }),
+                }
+            end
+        end,
+    })
+    untilTrue(function() return hbCalls == 1 end)
+    task.wait(0.1)
+    -- 第 2 次心跳进入主线阻塞，12 秒后并行探测备线，期间在途并发不得超过 2
+    f.advanceClock(33)
+    untilTrue(function() return hbCalls == 2 and inFlight == 1 end)
+    f.advanceClock(13)
+    untilTrue(function() return hbCalls == 3 and inFlight == 2 end)
+    -- 再跨过等待窗口与重试间隔，不得继续向已堵死的通道叠加第 4 条心跳
+    f.advanceClock(15)
+    task.wait(0.3)
+    assert(hbCalls == 3 and maxInFlight == 2, "双路均在途时不得继续堆积新心跳")
+    -- 阻塞 28 秒后主线终于返回 200（远超旧版 12 秒取消上限），应接纳续租而非丢弃
+    releasePrimary = true
+    untilTrue(function() return inFlight == 1 end)
+    -- 推进时钟超过初始 300 秒租约，验证已由晚到 200 续租成功（未误踢）
+    releaseAlt = true
+    untilTrue(function() return inFlight == 0 end)
+    task.wait(0.1)
+    -- 第 2/3 次心跳分别在 t=33 和 t=46 发出，续租至 t=346；推进至 t=310 应仍存活
+    f.advanceClock(249)
+    task.wait(0.25)
+    assert(f.owner.alive and #f.counter.kicks == 0, "超过12秒才返回的200心跳应成功续租")
+end)
+check("心跳连续失败按 3s->6s->12s->20s 指数退避，恢复后重置为正常周期",function()
+    local f = fixture({ networkHeartbeat = true, lease = 300 })
+    untilTrue(function() return f.counter.heartbeats == 1 end)
+    task.wait(0.1)
+    -- 第 1 次失败后退避 3s
+    f.advanceClock(2.5); task.wait(0.25)
+    assert(f.counter.heartbeats == 1, "首次失败 2.5s 内不应提前重试")
+    f.advanceClock(1.0)
+    untilTrue(function() return f.counter.heartbeats == 2 end)
+    task.wait(0.1)
+    -- 第 2 次失败后退避 6s
+    f.advanceClock(5.0); task.wait(0.25)
+    assert(f.counter.heartbeats == 2, "二次失败应退避 6s 而非固定 3s")
+    f.advanceClock(1.5)
+    untilTrue(function() return f.counter.heartbeats == 3 end)
+    task.wait(0.1)
+    -- 第 3 次失败后退避 12s
+    f.advanceClock(10.5); task.wait(0.25)
+    assert(f.counter.heartbeats == 3, "三次失败应退避 12s")
+    f.advanceClock(2.0)
+    untilTrue(function() return f.counter.heartbeats == 4 end)
+    task.wait(0.1)
+    -- 第 4 次失败后退避 20s，随后网络恢复
+    f.server.networkHeartbeat = false
+    f.advanceClock(18.0); task.wait(0.25)
+    assert(f.counter.heartbeats == 4, "四次失败应退避 20s")
+    f.advanceClock(2.5)
+    untilTrue(function() return f.counter.heartbeats == 5 end)
+    task.wait(0.1)
+    -- 成功后重置回 28-32s 周期：20s 内不再额外发心跳
+    f.advanceClock(20.0); task.wait(0.25)
+    assert(f.counter.heartbeats == 5 and f.owner.alive and #f.counter.kicks == 0)
+end)
+check("晚到旧主线200不回滚已切换的备线，晚到401顶号仍立即断开",function()
+    local edgeUrl = "https://edge.zldelf.cloud"
+    local hbUrls = {}
+    local releaseOldPrimary = false
+    local oldDone = false
+    local f = fixture({
+        fallbackApi = edgeUrl,
+        transport = function(args)
+            if args.Url:find("/heartbeat", 1, true) then
+                table.insert(hbUrls, args.Url)
+                local idx = #hbUrls
+                local body = serde.decode("json", args.Body)
+                if idx == 2 then
+                    while not releaseOldPrimary do task.wait(0.01) end
+                    oldDone = true
+                    return {
+                        StatusCode = 200,
+                        Body = serde.encode("json", {
+                            success = true,
+                            data = { sessionId = "fixture", sequence = body.sequence, remainingLeaseSeconds = 300, kind = "GAME", gameId = "demo" },
+                        }),
+                    }
+                end
+            end
+        end,
+    })
+    untilTrue(function() return #hbUrls == 1 end)
+    task.wait(0.1)
+    f.advanceClock(33)
+    untilTrue(function() return #hbUrls == 2 end)
+    -- 主线卡住超过 12s，备用线立即接管并成功
+    f.advanceClock(13)
+    untilTrue(function() return #hbUrls == 3 end)
+    task.wait(0.1)
+    assert(hbUrls[3]:find(edgeUrl, 1, true) == 1)
+    -- 较早发出的慢主线晚到 200 后，不得把 activeApi 覆写回慢主线
+    releaseOldPrimary = true
+    untilTrue(function() return oldDone end)
+    task.wait(0.1)
+    f.advanceClock(33)
+    untilTrue(function() return #hbUrls == 4 end)
+    assert(hbUrls[4]:find(edgeUrl, 1, true) == 1, "晚到旧主线不应把活跃线路回退为慢主线")
+
+    -- 晚到心跳若返回明确 401 顶号错误，仍须立刻终止本局
+    local releaseRevoked = false
+    local calls2 = 0
+    local f2 = fixture({
+        fallbackApi = edgeUrl,
+        transport = function(args)
+            if args.Url:find("/heartbeat", 1, true) then
+                calls2 += 1
+                if calls2 == 2 then
+                    while not releaseRevoked do task.wait(0.01) end
+                    return { StatusCode = 401, Body = serde.encode("json", { success = false, error = { code = "HUB_SESSION_REPLACED" } }) }
+                end
+            end
+        end,
+    })
+    untilTrue(function() return calls2 == 1 end)
+    task.wait(0.1)
+    f2.advanceClock(33)
+    untilTrue(function() return calls2 == 2 end)
+    f2.advanceClock(13)
+    untilTrue(function() return calls2 == 3 end)
+    task.wait(0.1)
+    releaseRevoked = true
+    untilTrue(function() return #f2.counter.kicks == 1 end)
+    assert(not f2.owner.alive and f2.counter.kicks[1]:find("其他实例或设备", 1, true))
+end)
+check("心跳请求永久挂死达 45 秒硬超时后释放并发槽并恢复续租",function()
+    local calls = 0
+    local f = fixture({
+        transport = function(args)
+            if args.Url:find("/heartbeat", 1, true) then
+                calls += 1
+                if calls == 2 then
+                    task.wait(120)
+                end
+            end
+        end,
+    })
+    untilTrue(function() return calls == 1 end)
+    task.wait(0.1)
+    f.advanceClock(33)
+    untilTrue(function() return calls == 2 end)
+    -- 挂死 25 秒期间（< 45s 硬超时），单路最多 1 条在途，不堆新请求
+    f.advanceClock(25); task.wait(0.25)
+    assert(calls == 2, "单路在途未达硬超时前不应并发堆叠")
+    -- 超过 45 秒硬超时后释放并发槽，自动发出第 3 条心跳并成功续租
+    f.advanceClock(22)
+    untilTrue(function() return calls == 3 end)
+    task.wait(0.05)
+    assert(f.owner.alive and #f.counter.kicks == 0)
+end)
 print("通过："..passed.." 项界面/监控解耦、原样加载、授权失效断开与竞态回归；Kick 为本地替身")
 
 -- 模拟 Kick 不销毁测试 VM；仅在全部检查通过后结束夹具进程，不宣称回收原脚本任务。
