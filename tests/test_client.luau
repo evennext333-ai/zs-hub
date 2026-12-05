@@ -20,7 +20,7 @@ end
 local function fixture(options)
     options = options or {}
     local objects, threads = {}, {}
-    local counter = {logins=0, loads=0, heartbeats=0, deletes=0, pings=0, loadIds={}, catalogs=0, feedbackLoads=0, feedbackPosts=0, feedbackVotes={}, guiLookups=0, starts=0, cleanups=0, kicks={}, warnings={}, sources={}, rawLoadBodies={}, openedUrls={}, copiedTexts={}}
+    local counter = {logins=0, loads=0, heartbeats=0, deletes=0, pings=0, loadIds={}, catalogs=0, recentPurchases=0, feedbackLoads=0, feedbackPosts=0, feedbackVotes={}, guiLookups=0, starts=0, cleanups=0, kicks={}, warnings={}, sources={}, rawLoadBodies={}, openedUrls={}, copiedTexts={}}
     local feedbackState = {counts={}, selections={}}
     if type(options.initialFeedbacks)=="table" then
         for id,sel in pairs(options.initialFeedbacks) do feedbackState.selections[id]=sel end
@@ -244,6 +244,13 @@ local function fixture(options)
             end
             data={version="hall-fixture",scripts=options.catalog or {entry}}
             if not server.omitCatalogServerTime then data.serverTime=serverNowSec() end
+        elseif args.Url:find("/recent-purchases",1,true) then
+            counter.recentPurchases+=1
+            if options.recentPurchasesError then
+                err=options.recentPurchasesError; status=503
+            else
+                data={items=options.recentPurchases or {}, serverTime=serverNowSec()}
+            end
         elseif args.Url:find("/heartbeat",1,true) then
             counter.heartbeats+=1;local networkFailure=server.networkHeartbeat;task.wait(server.delayHeartbeat)
             if networkFailure then err="NETWORK_ERROR";status=503
@@ -2240,6 +2247,67 @@ check("连续多次失败进入最后6秒临期仍收紧至3秒抢救续租",fun
     f.advanceClock(3.5)
     untilTrue(function() return f.counter.heartbeats == 11 end); task.wait(0.1)
     assert(f.owner.alive and #f.counter.kicks == 0, "租约剩余<=6秒时应仍按3秒抢救续租成功")
+end)
+check("最近购买气泡仅对未校验/单游用户弹出，支持跳转官网、收起隐藏、点×静默及 VIP 自动隐藏",function()
+    local items = {
+        { buyerMask="131****7030", action="购买了", itemLabel="种植花园 · 30天 Key", itemType="HUB_GAME_KEY", gameId="roblox-12345", occurredAt="2027-04-08T15:57:00.000Z" },
+        { buyerMask="188****2049", action="开通了", itemLabel="全游戏 VIP（1个月）", itemType="VIP_REDEEM", gameId=nil, occurredAt="2027-04-08T15:40:00.000Z" },
+    }
+    -- 1. 未校验 Key 用户：3s 后弹出第 1 条、点击跳转带 gameId 的商店、4.5s 后隐藏并轮播到第 2 条、收起隐藏、点 × 静默
+    local f = fixture({noKey=true, withOpenBrowser=true, recentPurchases=items})
+    untilTrue(function() return f.counter.recentPurchases == 1 end)
+    local bubble = f.byName("PurchaseBubble")
+    assert(not bubble.Visible, "初始 3 秒内不立即弹出购买气泡")
+    f.advanceClock(3.2)
+    untilTrue(function() return bubble.Visible end)
+    assert(f.byName("PurchaseBubbleTitle").Text == "131****7030 购买了 种植花园 · 30天 Key")
+    assert(f.byName("PurchaseBubbleSub").Text:find("3分钟前", 1, true) or f.byName("PurchaseBubbleSub").Text:find("刚刚", 1, true))
+    -- 校验桌面与手机紧凑端气泡不超出窗口且不覆盖结束本局按钮
+    for _, screen in ipairs({{1040,720},{793,311},{640,300}}) do
+        f.resize(screen[1], screen[2])
+        local win, stop = f.byName("HubWindow"), f.byName("EndSession")
+        assert(bubble.Position.X.Offset >= 0 and bubble.Position.X.Offset + bubble.Size.X.Offset <= win.Size.X.Offset)
+        assert(bubble.Position.Y.Offset >= 0 and bubble.Position.Y.Offset + bubble.Size.Y.Offset <= win.Size.Y.Offset)
+        local apart = bubble.Position.Y.Offset + bubble.Size.Y.Offset <= stop.Position.Y.Offset
+            or bubble.Position.X.Offset >= stop.Position.X.Offset + stop.Size.X.Offset
+        assert(apart, "购买气泡不覆盖结束本局按钮")
+    end
+    f.byName("PurchaseBubbleBody").Activated:Fire()
+    assert(#f.counter.openedUrls == 1 and f.counter.openedUrls[1]:find("store?gameId=roblox-12345", 1, true), "点击气泡应跳转对应游戏商店")
+    -- 4.5s 后自动隐藏，间隔 12.5s 后弹出第 2 条
+    f.advanceClock(4.7)
+    untilTrue(function() return not bubble.Visible end)
+    f.advanceClock(12.5)
+    untilTrue(function() return bubble.Visible end)
+    assert(f.byName("PurchaseBubbleTitle").Text == "188****2049 开通了 全游戏 VIP（1个月）")
+    -- 收起窗口立即隐藏气泡
+    f.click("收起")
+    assert(not bubble.Visible, "收起窗口时购买气泡应立即隐藏")
+    f.byName("ToggleHub").Activated:Fire()
+    f.advanceClock(13.0)
+    untilTrue(function() return bubble.Visible end)
+    -- 点击 × 关闭后本轮不再弹出
+    f.byName("PurchaseBubbleClose").Activated:Fire()
+    assert(not bubble.Visible)
+    f.advanceClock(20.0); task.wait(0.25)
+    assert(not bubble.Visible, "点击 × 后当前会话不再弹出购买气泡")
+
+    -- 2. 单游戏 Key 用户也展示购买气泡
+    local fGame = fixture({kind="GAME", gameId="demo", recentPurchases=items})
+    untilTrue(function() return fGame.counter.logins == 1 and fGame.counter.recentPurchases == 1 end)
+    fGame.advanceClock(3.2)
+    untilTrue(function() return fGame.byName("PurchaseBubble").Visible end)
+
+    -- 3. 全游戏 VIP 会员不弹出购买气泡；且接口失败时静默降级不影响核心流程
+    local fVip = fixture({kind="MEMBER", recentPurchases=items})
+    untilTrue(function() return fVip.counter.logins == 1 and fVip.counter.catalogs == 1 end)
+    fVip.advanceClock(10.0); task.wait(0.25)
+    assert(not fVip.byName("PurchaseBubble").Visible, "全游戏 VIP 不展示购买气泡")
+
+    local fErr = fixture({noKey=true, recentPurchasesError="UPSTREAM_UNAVAILABLE"})
+    untilTrue(function() return fErr.counter.catalogs == 1 and fErr.counter.recentPurchases >= 1 end)
+    fErr.advanceClock(5.0); task.wait(0.25)
+    assert(not fErr.byName("PurchaseBubble").Visible and fErr.byName("ScriptCard_hall-7") ~= nil, "购买气泡接口异常时应静默降级")
 end)
 print("通过："..passed.." 项界面/监控解耦、原样加载、授权失效断开与竞态回归；Kick 为本地替身")
 

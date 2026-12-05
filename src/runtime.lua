@@ -337,6 +337,40 @@ function Runtime.recentUpdates(scripts, nowMillis, maxCount)
     return items, todayCount
 end
 
+-- 规范化后端返回的最近购买记录（已由服务端脱敏）
+function Runtime.normalizeRecentPurchases(rawItems)
+    local result = {}
+    if type(rawItems) ~= "table" then return result end
+    for _, item in ipairs(rawItems) do
+        if type(item) == "table"
+            and type(item.buyerMask) == "string" and item.buyerMask ~= ""
+            and type(item.itemLabel) == "string" and item.itemLabel ~= ""
+            and type(item.occurredAt) == "string" and item.occurredAt ~= "" then
+            local action = item.action == "开通了" and "开通了" or "购买了"
+            local gameId = (type(item.gameId) == "string" and item.gameId ~= "") and item.gameId or nil
+            table.insert(result, {
+                buyerMask = item.buyerMask,
+                action = action,
+                itemLabel = item.itemLabel,
+                gameId = gameId,
+                occurredAt = item.occurredAt,
+            })
+        end
+    end
+    return result
+end
+
+-- 格式化单条购买气泡的主文案与副文案
+function Runtime.purchaseBubbleText(item, nowMillis)
+    if type(item) ~= "table" then return "", "" end
+    local buyer = tostring(item.buyerMask or "匿名用户")
+    local action = item.action == "开通了" and "开通了" or "购买了"
+    local label = tostring(item.itemLabel or "全游戏 VIP")
+    local occurredMs = Runtime.parseIsoMillis(item.occurredAt)
+    local timeText = Runtime.updateTimeText(occurredMs, nowMillis)
+    return buyer .. " " .. action .. " " .. label, timeText .. " · 点击前往官网商店 →"
+end
+
 -- One horizontal workspace on every device; undersized viewports scale it as a unit.
 function Runtime.layout(availableWidth, availableHeight, count, universalCount, gameNavCount, showUniversal, hasDailyUpdates)
     availableWidth = math.max(1, tonumber(availableWidth) or 600)

@@ -35,6 +35,8 @@ local endSession, login, run, mountUI
 local view, mountingUI = nil, false
 local statusMessage = "正在获取正式目录…"
 local catalog = {}
+local recentPurchases = {}
+local recentPurchasesLoaded, recentPurchasesLoading = false, false
 local loadCounts = {}
 local feedbackCounts = {}
 local myFeedbacks = {}
@@ -104,7 +106,7 @@ local activeApi = API
 local fallbackApi = (type(FALLBACK_API) == "string" and FALLBACK_API ~= "" and FALLBACK_API ~= API) and FALLBACK_API or nil
 local catalogBusy, catalogRetry = false, false
 local catalogFailed, catalogError, catalogAutoRetries, catalogRetryScheduled = false, nil, 0, false
-local loadCatalog, loadFeedbacks, submitFeedback
+local loadCatalog, loadRecentPurchases, loadFeedbacks, submitFeedback
 local function openPurchaseUrl(targetGameId)
     local targetUrl = Runtime.purchaseUrl(targetGameId)
     local function try(callback)
@@ -898,11 +900,47 @@ local function buildView(uiContext)
     }, updatePanel)
     local updateRows = {}
 
+    -- 窗口右下角浮层购买气泡（仅对未校验/单游戏 Key 用户间歇弹出，点击直达官网商店）
+    local purchaseBubble = rounded(object("Frame", {
+        Name = "PurchaseBubble", BackgroundColor3 = colors.surfaceElevated, BorderSizePixel = 0,
+        ClipsDescendants = true, Visible = false, Active = true, ZIndex = 20,
+    }, panel), 11)
+    outline(purchaseBubble, colors.accentBorder)
+    local purchaseBubbleBody = object("TextButton", {
+        Name = "PurchaseBubbleBody", Text = "", BackgroundTransparency = 1, BorderSizePixel = 0,
+        Active = true, Selectable = true, AutoButtonColor = false, ZIndex = 21,
+    }, purchaseBubble)
+    local purchaseBubbleIcon = rounded(text(purchaseBubbleBody, "PurchaseBubbleIcon", "🛒", 13, colors.accent), 8)
+    purchaseBubbleIcon.BackgroundTransparency = 0
+    purchaseBubbleIcon.BackgroundColor3 = colors.accentBg
+    purchaseBubbleIcon.TextXAlignment = Enum.TextXAlignment.Center
+    purchaseBubbleIcon.TextYAlignment = Enum.TextYAlignment.Center
+    purchaseBubbleIcon.TextWrapped = false
+    purchaseBubbleIcon.ZIndex = 21
+    local purchaseBubbleTitle = text(purchaseBubbleBody, "PurchaseBubbleTitle", "", 11, colors.text)
+    purchaseBubbleTitle.Font = Enum.Font.GothamMedium
+    purchaseBubbleTitle.TextWrapped = false
+    purchaseBubbleTitle.TextYAlignment = Enum.TextYAlignment.Center
+    purchaseBubbleTitle.ZIndex = 21
+    local purchaseBubbleSub = text(purchaseBubbleBody, "PurchaseBubbleSub", "", 10, colors.accent)
+    purchaseBubbleSub.TextWrapped = false
+    purchaseBubbleSub.TextYAlignment = Enum.TextYAlignment.Center
+    purchaseBubbleSub.ZIndex = 21
+    local purchaseBubbleClose = rounded(object("TextButton", {
+        Name = "PurchaseBubbleClose", Text = "×", BackgroundColor3 = colors.surface, TextColor3 = colors.muted,
+        Font = Enum.Font.GothamBold, TextSize = 12, TextScaled = false,
+        Active = true, Selectable = true, AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 22,
+    }, purchaseBubble), 6)
+    outline(purchaseBubbleClose, colors.border)
+
     local cards, cardParts = {}, {}
     local navButtons, navParts = {}, {}
     local groups, activeGroup = {}, nil
     local recentUpdates, todayUpdateCount = {}, 0
     local tickerIndex, tickerActiveSlot, tickerHovering, tickerTransitioning = 1, tickerSlotA, false, false
+    local purchaseBubbleIndex, purchaseBubbleShowing, purchaseBubbleDismissed, purchaseBubbleHovering = 1, false, false, false
+    local purchaseBubbleTargetPos, purchaseBubbleHiddenPos = UDim2.fromOffset(0, 0), UDim2.fromOffset(0, 0)
+    local currentBubbleItem = nil
     local highlightedScriptId, highlightToken = nil, 0
     local suppressSearchRender = false
     local lastViewportW, lastViewportH = 1040, 720
@@ -1151,6 +1189,11 @@ local function buildView(uiContext)
         backToGalleryBtn.Visible = not inGallery and (activeGroup ~= nil and not activeGroup.isCurrent)
         gameNavList.Visible = inGallery
         dailyUpdateBar.Visible = #recentUpdates > 0
+        local isVipMember = verified and entitlement.kind == "MEMBER"
+        if purchaseBubbleShowing and (isVipMember or purchaseBubbleDismissed or not panel.Visible or authPrompt.Visible or updateModal.Visible or #recentPurchases == 0) then
+            purchaseBubbleShowing = false
+            purchaseBubble.Visible = false
+        end
 
         local viewingOther = activeGroup and not activeGroup.isCurrent
         local showRetryCatalog = #catalog == 0 and catalogFailed and owner.alive
@@ -1545,6 +1588,19 @@ local function buildView(uiContext)
         place(footerNote, layout.left, layout.footerY + 6, layout.mainWidth - 124, 36)
         place(stopButton, layout.compact and pad or w - pad - 112, layout.footerY, layout.compact and sidebarWidth or 112, 44)
         footerNote.Visible = not layout.compact
+        local pbW = layout.compact and 258 or 296
+        local pbH = layout.compact and 44 or 48
+        local pbX = w - pad - pbW
+        local pbY = layout.compact and (layout.height - pbH - 10) or (layout.footerY - pbH - 8)
+        purchaseBubbleTargetPos = UDim2.fromOffset(pbX, pbY)
+        purchaseBubbleHiddenPos = UDim2.fromOffset(pbX, pbY + 14)
+        purchaseBubble.Size = UDim2.fromOffset(pbW, pbH)
+        purchaseBubble.Position = purchaseBubbleShowing and purchaseBubbleTargetPos or purchaseBubbleHiddenPos
+        place(purchaseBubbleBody, 0, 0, pbW - 26, pbH)
+        place(purchaseBubbleIcon, 8, math.floor((pbH - 28) / 2), 28, 28)
+        place(purchaseBubbleTitle, 42, layout.compact and 6 or 7, pbW - 72, 16)
+        place(purchaseBubbleSub, 42, layout.compact and 23 or 25, pbW - 72, 15)
+        place(purchaseBubbleClose, pbW - 24, math.floor((pbH - 22) / 2), 20, 22)
         moveWindow(dragOffset)
         moveToggle(toggleOffset)
     end
@@ -1552,6 +1608,8 @@ local function buildView(uiContext)
     bindClick(collapseButton, function()
         dragInput = nil
         toggleDragInput, toggleDragged = nil, false
+        purchaseBubbleShowing = false
+        purchaseBubble.Visible = false
         panel.Visible = false
         toggle.Visible = true
         moveToggle(toggleOffset)
@@ -2038,6 +2096,77 @@ local function buildView(uiContext)
         end
     end)
     uiContext.onCleanup(function() pcall(task.cancel, tickerTask) end)
+    local function canShowPurchaseBubble()
+        if not uiContext.alive or purchaseBubbleDismissed or #recentPurchases == 0 then return false end
+        if not panel.Visible or authPrompt.Visible or updateModal.Visible then return false end
+        if token ~= nil and entitlement ~= nil and entitlement.kind == "MEMBER" then return false end
+        return true
+    end
+    bindClick(purchaseBubbleBody, function()
+        if currentBubbleItem then
+            triggerPurchase(currentBubbleItem.gameId)
+        end
+    end)
+    bindClick(purchaseBubbleClose, function()
+        purchaseBubbleDismissed = true
+        purchaseBubbleShowing = false
+        purchaseBubble.Visible = false
+    end)
+    pcall(function()
+        if purchaseBubble.MouseEnter and type(purchaseBubble.MouseEnter.Connect) == "function" then
+            connect(purchaseBubble.MouseEnter, function() purchaseBubbleHovering = true end)
+        end
+        if purchaseBubble.MouseLeave and type(purchaseBubble.MouseLeave.Connect) == "function" then
+            connect(purchaseBubble.MouseLeave, function() purchaseBubbleHovering = false end)
+        end
+    end)
+    local nextBubbleAt = os.clock() + 3.0
+    local purchaseBubbleTask = task.spawn(function()
+        while uiContext.alive do
+            local nowClock = os.clock()
+            if purchaseBubbleShowing then
+                if not canShowPurchaseBubble() then
+                    purchaseBubbleShowing = false
+                    purchaseBubble.Visible = false
+                    nextBubbleAt = nowClock + 3.0
+                elseif not purchaseBubbleHovering and nowClock >= nextBubbleAt then
+                    purchaseBubbleShowing = false
+                    purchaseBubble.Visible = false
+                    if #recentPurchases > 0 then
+                        purchaseBubbleIndex = (purchaseBubbleIndex % #recentPurchases) + 1
+                    end
+                    nextBubbleAt = nowClock + (8 + math.random() * 4)
+                end
+            else
+                if canShowPurchaseBubble() and nowClock >= nextBubbleAt then
+                    if purchaseBubbleIndex < 1 or purchaseBubbleIndex > #recentPurchases then
+                        purchaseBubbleIndex = 1
+                    end
+                    local item = recentPurchases[purchaseBubbleIndex]
+                    if item then
+                        currentBubbleItem = item
+                        local nowMs = nil
+                        if serverTimeAnchor ~= nil and serverClockAnchor ~= nil then
+                            nowMs = (serverTimeAnchor + (nowClock - serverClockAnchor)) * 1000
+                        else
+                            local okNow, value = pcall(function() return DateTime.now().UnixTimestampMillis end)
+                            if okNow then nowMs = value end
+                        end
+                        local titleText, subText = Runtime.purchaseBubbleText(item, nowMs)
+                        purchaseBubbleTitle.Text = titleText
+                        purchaseBubbleSub.Text = subText
+                        purchaseBubble.Position = purchaseBubbleHiddenPos
+                        purchaseBubble.Visible = true
+                        purchaseBubbleShowing = true
+                        slideTicker(purchaseBubble, purchaseBubbleTargetPos, 0.26)
+                        nextBubbleAt = nowClock + 4.5
+                    end
+                end
+            end
+            task.wait(0.2)
+        end
+    end)
+    uiContext.onCleanup(function() pcall(task.cancel, purchaseBubbleTask) end)
     assert(gui.Parent == guiParent, "界面创建期间已被清理")
     return currentView
 end
@@ -2269,6 +2398,19 @@ task.spawn(function()
         task.wait(0.2)
     end
 end)
+loadRecentPurchases = function()
+    if not owner.alive or recentPurchasesLoaded or recentPurchasesLoading then return end
+    if token ~= nil and entitlement ~= nil and entitlement.kind == "MEMBER" then return end
+    recentPurchasesLoading = true
+    local data = api("GET", "/api/hub/recent-purchases")
+    recentPurchasesLoading = false
+    if not owner.alive then return end
+    if data and type(data.items) == "table" then
+        syncServerTime(data.serverTime)
+        recentPurchases = Runtime.normalizeRecentPurchases(data.items)
+        recentPurchasesLoaded = true
+    end
+end
 loadCatalog = function()
     if not owner.alive then return end
     if catalogBusy then catalogRetry = true return end
@@ -2301,6 +2443,10 @@ loadCatalog = function()
             end
         end
         if view then view.render() end
+        if loadRecentPurchases and not recentPurchasesLoaded and not recentPurchasesLoading
+            and not (token ~= nil and entitlement ~= nil and entitlement.kind == "MEMBER") then
+            task.spawn(loadRecentPurchases)
+        end
         if statusMessage == "正在获取正式目录…"
             or statusMessage == "正在重新获取目录…"
             or statusMessage:find("目录下载失败", 1, true) == 1 then

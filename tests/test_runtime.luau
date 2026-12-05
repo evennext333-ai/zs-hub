@@ -86,6 +86,14 @@ local recItems, recToday = Runtime.recentUpdates({
 assert(recToday == 2 and #recItems == 2)
 assert(recItems[1].script.id == "s-new" and recItems[1].kind == "new" and recItems[1].kindLabel == "上新" and recItems[1].gameName == "游戏B")
 assert(recItems[2].script.id == "s-upd" and recItems[2].kind == "update" and recItems[2].kindLabel == "更新" and recItems[2].gameName == "通用脚本")
+local normPurchases = Runtime.normalizeRecentPurchases({
+    { buyerMask = "131****7030", action = "购买了", itemLabel = "全游戏月卡 VIP", occurredAt = "2026-12-02T01:55:00.000Z" },
+    { buyerMask = "188****2049", action = "开通了", itemLabel = "种植花园 · 30天 Key", gameId = "roblox-12345", occurredAt = "2026-12-02T01:45:00.000Z" },
+    { buyerMask = "", itemLabel = "无效记录", occurredAt = "2026-12-02T01:45:00.000Z" },
+})
+assert(#normPurchases == 2 and normPurchases[2].gameId == "roblox-12345" and normPurchases[2].action == "开通了")
+local pbTitle, pbSub = Runtime.purchaseBubbleText(normPurchases[2], nowMs)
+assert(pbTitle == "188****2049 开通了 种植花园 · 30天 Key" and pbSub == "15分钟前 · 点击前往官网商店 →")
 for _,screen in ipairs({{1040,720},{900,580},{793,311},{627,297},{640,300}}) do
     local withTicker = Runtime.layout(screen[1], screen[2], 3, 2, 21, true, true)
     assert(withTicker.tickerHeight > 0 and withTicker.detailTop >= withTicker.tickerTop + withTicker.tickerHeight + 6)
